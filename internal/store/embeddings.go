@@ -1,10 +1,11 @@
 package store
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"math"
-	"sort"
+	"slices"
 	"time"
 )
 
@@ -119,26 +120,53 @@ func (s *Store) DeleteEmbedding(entityID string) error {
 
 // FindSimilar finds the top-K most similar entities to a query vector using cosine similarity.
 func (s *Store) FindSimilar(queryVec []float32, limit int) ([]SimilarityResult, error) {
-	embeddings, err := s.GetAllEmbeddings()
+	// Stream active vectors and retain only the best K. Archived symbols
+	// must never displace live matches, even in older indexes.
+	rows, err := s.db.Query(`SELECT v.entity_id, v.embedding FROM entity_embeddings v
+		JOIN entities e ON e.id=v.entity_id WHERE e.status='active'`)
 	if err != nil {
 		return nil, err
 	}
-
-	results := make([]SimilarityResult, 0, len(embeddings))
-	for _, e := range embeddings {
-		sim := cosineSimilarity(queryVec, e.Embedding)
-		results = append(results, SimilarityResult{
-			EntityID:   e.EntityID,
-			Similarity: sim,
-		})
+	defer rows.Close()
+	compare := func(a, b SimilarityResult) int {
+		if c := cmp.Compare(b.Similarity, a.Similarity); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.EntityID, b.EntityID)
 	}
-
-	sort.Slice(results, func(i, j int) bool {
-		return results[i].Similarity > results[j].Similarity
-	})
-
-	if limit > 0 && len(results) > limit {
-		results = results[:limit]
+	results := []SimilarityResult{}
+	var vector []float32
+	for rows.Next() {
+		var id string
+		var data []byte
+		if err := rows.Scan(&id, &data); err != nil {
+			return nil, err
+		}
+		if err := json.Unmarshal(data, &vector); err != nil {
+			return nil, fmt.Errorf("decode embedding %s: %w", id, err)
+		}
+		if len(vector) != len(queryVec) || len(vector) == 0 {
+			continue
+		}
+		match := SimilarityResult{EntityID: id, Similarity: cosineSimilarity(queryVec, vector)}
+		if limit <= 0 {
+			results = append(results, match)
+			continue
+		}
+		i, _ := slices.BinarySearchFunc(results, match, compare)
+		if i >= limit {
+			continue
+		}
+		if len(results) == limit {
+			results = results[:limit-1]
+		}
+		results = slices.Insert(results, i, match)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if limit <= 0 {
+		slices.SortFunc(results, compare)
 	}
 	return results, nil
 }
@@ -188,7 +216,7 @@ func (s *Store) NeedsEmbedding(modelVersion string) ([]string, error) {
 // EmbeddingCount returns the number of stored embeddings.
 func (s *Store) EmbeddingCount() (int, error) {
 	var count int
-	err := s.db.QueryRow(`SELECT COUNT(*) FROM entity_embeddings`).Scan(&count)
+	err := s.db.QueryRow(`SELECT COUNT(*) FROM entity_embeddings v JOIN entities e ON e.id=v.entity_id WHERE e.status='active'`).Scan(&count)
 	return count, err
 }
 

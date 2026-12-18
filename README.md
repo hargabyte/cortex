@@ -1,25 +1,13 @@
 # Cortex (cx)
 
-**A codebase intelligence tool that gives AI agents structural understanding of your code.**
+Cortex builds a versioned map of your code for AI coding agents. Ask a question in a terminal or use MCP to find symbols, inspect callers and check the likely impact of an edit.
 
-Cortex builds a dependency graph of your entire codebase and exposes it through a simple CLI and MCP server. Instead of grep-and-hope, your AI assistant gets a map: what calls what, what's important, what breaks if you change something.
+```bash
+cx scan
+cx "fix login failures" --budget 1200
+```
 
-## Why Cortex?
-
-AI coding assistants are blind. They can read files, but they can't see structure. When you ask an agent to "add rate limiting to the API," it doesn't know where your API lives, what calls it, or which functions are critical. It spends dozens of tool calls exploring just to figure out where it is.
-
-Cortex solves this with a persistent code graph:
-
-| Question | Without Cortex | With Cortex |
-|----------|---------------|-------------|
-| What code relates to this task? | Grep, explore, hope | `cx --smart "add auth"` |
-| Is this file safe to edit? | Hope for the best | `cx check file.go` |
-| What breaks if I change this? | No idea | `cx admin impact file.go` |
-| What's the most important code? | Ask the developer | `cx find --keystones` |
-| What's dead code? | Manual audit | `cx find --dead` |
-| Where should I start? | Guess | `cx --map` |
-
----
+Each task returns relevant source locations, stable references for that scan and a short `next` list. An agent can choose to inspect a symbol, trace its callers or check a file. No interactive terminal is required.
 
 ## Installation
 
@@ -62,25 +50,47 @@ Invoke-WebRequest -Uri "https://github.com/hargabyte/cortex/releases/latest/down
 ```bash
 git clone https://github.com/hargabyte/cortex.git
 cd cortex
-CGO_ENABLED=1 go build -o cx ./cmd/cx
+CGO_ENABLED=1 go build -tags=gms_pure_go -o cx ./cmd/cx
 sudo mv cx /usr/local/bin/
 ```
 
-Requires Go 1.24+ and a C compiler (gcc/clang) for tree-sitter parsing.
+Build this checkout with Go 1.26.5 or newer and a C compiler for tree-sitter. The `gms_pure_go` tag uses Go regular expressions for Dolt and avoids an additional native ICU dependency. CI and release builds use this tag.
+
+```powershell
+# Windows with MinGW GCC on PATH
+$env:CGO_ENABLED = "1"
+go build -tags=gms_pure_go -o cx.exe ./cmd/cx
+```
+
+Run `cx --version` to check which binary your agent finds. If `cx --for-agents` does not return JSON, build this checkout and point the agent at the new executable.
 
 ---
 
 ## Quick Start
 
+From the project root, run `cx scan` once. Use `cx setup` to preview a short reminder for future sessions. It only edits instruction files with `--write`.
+
 ```bash
-cd your-project
-cx scan                            # Build the code graph (one-time, ~30 seconds)
-cx --smart "add authentication"    # Get task-focused context
-cx find LoginUser                  # Search for entities
-cx check src/auth/handler.go       # Safety check before editing
+cx setup --write                  # AGENTS.md
+cx setup --target both --write    # AGENTS.md and CLAUDE.md
+cx setup --remove --target both   # Preview removal, add --write to apply
 ```
 
----
+The managed section has start and end markers. Repeating setup updates only that section. Review the diff and commit the instructions if the whole team should use them.
+
+| Agent goal | Command |
+|---|---|
+| Recover after context loss | `cx` or `cx --for-agents` for compact JSON |
+| Start with a task | `cx "fix login failures" --budget 1200` |
+| Search with a single keyword | `cx --smart login` |
+| Inspect a symbol or its callers | `cx LoginUser` or `cx --trace LoginUser` |
+| Get context for a path | `cx --for src/auth/login.go` |
+| Assess impact before editing | `cx check src/auth/login.go` |
+| Compare files with the last scan | `cx call diff '{}'` |
+| Check staged code before rescanning | `cx check` or `cx check --all` for both Git snapshots |
+| Refresh the graph | `cx scan --incremental` |
+
+Startup checks for an index without opening Dolt. Use `cx --full` for graph counts and keystones, or `cx --help --for-agents` for the complete CLI schema. A project can supply a custom bare-command greeting in `.cx/PRIME.md`.
 
 ## Commands
 
@@ -107,7 +117,7 @@ cx --blame LoginUser               # Entity commit history
 - `--staged` — Context for staged changes only
 - `--for <file>` — Full neighborhood context for a specific file
 - `--map` — Project skeleton with function signatures
-- `--budget N` — Token budget (default: 4000)
+- `--budget N` — Estimated entity tokens (default 4000). Output metadata, warnings and actions add overhead.
 - `--depth N` — Max graph hops for `--smart` (default: 2)
 
 ### `cx find <pattern>` — Search and Discover
@@ -140,6 +150,7 @@ cx check --coverage                # Coverage summary
 
 ```bash
 cx scan                            # Full scan (first time or rescan)
+cx scan --incremental              # Reuse unchanged files when possible
 cx scan src/auth/                  # Scan specific directory
 ```
 
@@ -150,7 +161,8 @@ Scans your codebase with tree-sitter, extracts entities (functions, classes, typ
 Direct access to all 14 Cortex tools via JSON, designed for programmatic use and MCP pipe mode:
 
 ```bash
-cx call --list                              # See all tools with parameter schemas
+cx call --list context                      # One schema, no index required
+cx call --list                              # All tool schemas
 cx call context '{"smart":"add auth","budget":8000}'
 cx call safe '{"target":"src/api/handler.go"}'
 cx call find '{"pattern":"LoginUser"}'
@@ -159,6 +171,12 @@ cx call map '{}'
 
 # Pipe mode (multiple calls, one process)
 echo '{"tool":"cx_find","args":{"pattern":"Store"}}' | cx call --pipe
+```
+
+To follow a suggestion, pass its `tool` and `args` to MCP or send that single JSON object on one line to `cx call --pipe`. For example, with jq installed, this follows the first suggestion when one is available.
+
+```bash
+cx "fix login failures" --format json | jq -c '.next[0] // empty' | cx call --pipe
 ```
 
 ### `cx admin` — Administrative Commands
@@ -279,12 +297,11 @@ Add to `.vscode/mcp.json` in your project:
 
 ### Claude Code Session Hook
 
-For Claude Code users, you can set up a session hook that automatically provides codebase context at the start of each session:
+The optional [session hook](scripts/cx-session-hook.sh) prints the compact JSON guide. It uses the first `cx` on the shell's PATH. Set `CX_BIN` to the absolute executable path if several versions are installed. Install the hook from this checkout on a POSIX shell.
 
 ```bash
-# Download the hook script
 mkdir -p ~/bin
-curl -o ~/bin/cx-session-hook.sh https://raw.githubusercontent.com/hargabyte/cortex/master/scripts/cx-session-hook.sh
+cp scripts/cx-session-hook.sh ~/bin/
 chmod +x ~/bin/cx-session-hook.sh
 ```
 
@@ -324,7 +341,7 @@ Your Codebase             Cortex                    AI Agent
 4. **Rank** — PageRank identifies which entities are critical
 5. **Version** — Every scan creates a Dolt commit, giving you full change history
 
-The database lives in `.cx/cortex/` inside your project. Add `.cx/` to your `.gitignore`.
+Read the [embedded Dolt upgrade notes](docs/dolt.md) before sharing an index across versions. The database lives in `.cx/cortex/` inside your project. Add `.cx/` to your `.gitignore`.
 
 ---
 
@@ -353,7 +370,7 @@ Here's how an AI agent uses Cortex during a typical coding task:
 
 ```bash
 # 1. Start of session — get oriented
-cx --smart "add rate limiting to API" --budget 8000
+cx "add rate limiting to API" --budget 1200
 
 # 2. Find relevant code
 cx find "rate limit"

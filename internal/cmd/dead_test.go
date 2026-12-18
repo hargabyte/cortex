@@ -122,6 +122,11 @@ func TestRunDead(t *testing.T) {
 		t.Fatalf("Failed to save metrics: %v", err)
 	}
 
+	// Release the fixture writer before the command opens the same index.
+	if err := storeDB.Close(); err != nil {
+		t.Fatal(err)
+	}
+
 	// Change to temp directory so command can find the store
 	oldDir, _ := os.Getwd()
 	os.Chdir(tmpDir)

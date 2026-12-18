@@ -26,7 +26,7 @@ This is the single entry point for all CX operations. Tools accept JSON
 arguments and return JSON results.
 
 Modes:
-  cx call --list                          List all tools and parameters
+  cx call --list [tool]                   List all tools and parameters
   cx call <tool> '{"key":"value"}'        Call a tool with JSON args
   cx call --pipe                          Read JSON lines from stdin
 
@@ -52,7 +52,7 @@ func init() {
 
 func runCall(cmd *cobra.Command, args []string) error {
 	if callList {
-		return runCallList()
+		return runCallList(args)
 	}
 	if callPipe {
 		return runCallPipe()
@@ -63,14 +63,18 @@ func runCall(cmd *cobra.Command, args []string) error {
 	return runCallSingle(args)
 }
 
-func runCallList() error {
-	srv, err := mcp.New(mcp.Config{Tools: mcp.AllTools})
-	if err != nil {
-		return fmt.Errorf("create server: %w", err)
+func runCallList(args []string) error {
+	names := mcp.AllTools
+	if len(args) > 1 {
+		return fmt.Errorf("usage: cx call --list [tool]")
 	}
-	defer srv.Close()
-
-	schemas := srv.GetToolSchemas()
+	if len(args) == 1 {
+		names = []string{normalizeToolName(args[0])}
+	}
+	schemas := mcp.Schemas(names)
+	if len(schemas) == 0 {
+		return fmt.Errorf("unknown tool %q, run 'cx call --list'", args[0])
+	}
 
 	switch outputFormat {
 	case "json":

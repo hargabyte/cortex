@@ -16,12 +16,11 @@ These commands are used less frequently during normal agent workflows.
 For everyday use, prefer: cx, cx find, cx check, cx scan.
 
 Subcommands:
-  db          Database management (info, compact, doctor, export)
+  db          Database management (info, compact, doctor)
   tag         Entity tag management (add, remove, list, find)
   sql         Execute SQL directly
   doctor      Health check
   blame       Entity commit history
-  daemon      Daemon control (start, stop, status)
   diff        Show entity changes between commits
   history     Show Dolt commit history
   stale       Find unchanged entities
@@ -29,11 +28,8 @@ Subcommands:
   branch      List/manage branches
   reset       Reset database
   rollback    Rollback to previous state
-  guide       Codebase documentation
-  report      Generate reports
   serve       Start MCP server
   impact      Analyze blast radius
-  coverage    Import/analyze coverage data
 
 Examples:
   cx admin db info              # Database statistics
@@ -49,7 +45,7 @@ Examples:
 var adminDbCmd = &cobra.Command{
 	Use:   "db",
 	Short: "Database management commands",
-	Long:  `Database management: info, compact, doctor, export.`,
+	Long:  `Database management: info, compact, doctor.`,
 }
 
 var adminDbInfoCmd = &cobra.Command{
@@ -78,12 +74,12 @@ var adminTagCmd = &cobra.Command{
 
 var adminTagAddCmd = &cobra.Command{
 	Use: "add <entity> <tags...>", Short: "Add tags to an entity",
-	RunE: runTagAdd,
+	Args: cobra.MinimumNArgs(2), RunE: runTagAdd,
 }
 
 var adminTagRemoveCmd = &cobra.Command{
 	Use: "remove <entity> <tag>", Short: "Remove a tag from an entity",
-	RunE: runTagRemove,
+	Args: cobra.ExactArgs(2), RunE: runTagRemove,
 }
 
 var adminTagListCmd = &cobra.Command{
@@ -93,7 +89,7 @@ var adminTagListCmd = &cobra.Command{
 
 var adminTagFindCmd = &cobra.Command{
 	Use: "find <tag>", Short: "Find entities by tag",
-	RunE: runTagFind,
+	Args: cobra.MinimumNArgs(1), RunE: runTagFind,
 }
 
 // ── direct wrappers ──────────────────────────────────────────
@@ -151,8 +147,8 @@ var adminRollbackCmd = &cobra.Command{
 }
 
 var adminImpactCmd = &cobra.Command{
-	Use: "impact [file-or-entity]", Short: "Analyze blast radius",
-	RunE: runImpact,
+	Use: "impact <file-or-entity>", Short: "Analyze blast radius",
+	Args: cobra.ExactArgs(1), RunE: runImpact,
 }
 
 func init() {

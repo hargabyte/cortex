@@ -1,0 +1,112 @@
+package cmd
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+
+	"github.com/anthropics/cx/internal/config"
+	"github.com/anthropics/cx/internal/store"
+	"github.com/spf13/cobra"
+	"gopkg.in/yaml.v3"
+)
+
+// Bootstrapping should work without an index, including while a server owns it.
+// Report index presence separately from graph health. Only --full opens Dolt.
+type session struct {
+	Version   string         `json:"version" yaml:"version"`
+	Root      string         `json:"root" yaml:"root"`
+	Index     string         `json:"index" yaml:"index"`
+	Start     string         `json:"start" yaml:"start"`
+	Next      []string       `json:"next" yaml:"next"`
+	Graph     map[string]int `json:"graph,omitempty" yaml:"graph,omitempty"`
+	Keystones []string       `json:"keystones,omitempty" yaml:"keystones,omitempty"`
+}
+
+func runSessionRecovery(cmd *cobra.Command) error {
+	cxDir, err := config.FindConfigDir(".")
+	if err != nil && !errors.Is(err, config.ErrConfigNotFound) {
+		return err
+	}
+	root, err := config.ProjectRoot(".")
+	if err != nil {
+		return err
+	}
+	if cxDir != "" {
+		root = filepath.Dir(cxDir)
+		if !forAgents && !contextFull && outputFormat == "yaml" {
+			content, err := os.ReadFile(filepath.Join(cxDir, "PRIME.md"))
+			if err == nil {
+				_, err = cmd.OutOrStdout().Write(content)
+				return err
+			}
+			if !os.IsNotExist(err) {
+				return err
+			}
+		}
+	}
+	info := session{Version: Version, Root: root, Index: "missing", Start: "cx scan", Next: []string{`cx "<task>"`, "cx setup"}}
+	if cxDir != "" {
+		exists, err := store.HasIndex(cxDir)
+		if err != nil {
+			return err
+		}
+		if exists {
+			info.Index = "present"
+			info.Start = `cx "<task>" --budget 1200`
+			info.Next = []string{"cx --for <path>", "cx check <path>", "cx --diff", "cx call --list"}
+			if contextFull {
+				if err := info.details(cxDir); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	if forAgents || outputFormat == "json" || outputFormat == "jsonl" {
+		enc := json.NewEncoder(cmd.OutOrStdout())
+		enc.SetEscapeHTML(false)
+		return enc.Encode(info)
+	}
+	enc := yaml.NewEncoder(cmd.OutOrStdout())
+	enc.SetIndent(2)
+	defer enc.Close()
+	return enc.Encode(info)
+}
+
+func (info *session) details(cxDir string) error {
+	db, err := store.Open(cxDir)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	files, err := db.CountFileIndex()
+	if err != nil {
+		return err
+	}
+	symbols, err := db.CountEntities(store.EntityFilter{Status: "active"})
+	if err != nil {
+		return err
+	}
+	edges, err := db.CountDependencies()
+	if err != nil {
+		return err
+	}
+	info.Graph = map[string]int{"files": files, "symbols": symbols, "dependencies": edges}
+	if files == 0 {
+		info.Index = "empty"
+		info.Start = "cx scan"
+		return nil
+	}
+	top, err := db.GetTopByPageRank(5)
+	if err != nil {
+		return err
+	}
+	for _, m := range top {
+		if e, err := db.GetEntity(m.EntityID); err == nil && e.Status == "active" {
+			info.Keystones = append(info.Keystones, fmt.Sprintf("%s @ %s", e.Name, formatStoreLocation(e)))
+		}
+	}
+	return nil
+}

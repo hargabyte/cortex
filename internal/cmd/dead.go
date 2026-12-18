@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"fmt"
+	"github.com/anthropics/cx/internal/guard"
 	"os"
 	"sort"
 	"strings"
@@ -145,7 +146,7 @@ func runDead(cmd *cobra.Command, args []string) error {
 
 	// --- Tier 1: Definite — private, zero callers ---
 	for _, e := range entities {
-		if e.EntityType == "import" || isKnownEntryPoint(e) {
+		if e.EntityType == "import" || guard.IsKnownEntryPoint(e) {
 			continue
 		}
 		if typeFilter != "" && !matchesDeadTypeFilter(e.EntityType, typeFilter) {
@@ -175,7 +176,7 @@ func runDead(cmd *cobra.Command, args []string) error {
 	// --- Tier 2: Probable — exported, zero internal callers ---
 	if deadTier >= 2 || deadIncludeExports {
 		for _, e := range entities {
-			if e.EntityType == "import" || isKnownEntryPoint(e) {
+			if e.EntityType == "import" || guard.IsKnownEntryPoint(e) {
 				continue
 			}
 			if typeFilter != "" && !matchesDeadTypeFilter(e.EntityType, typeFilter) {
@@ -213,7 +214,7 @@ func runDead(cmd *cobra.Command, args []string) error {
 		for changed {
 			changed = false
 			for _, e := range entities {
-				if e.EntityType == "import" || isKnownEntryPoint(e) {
+				if e.EntityType == "import" || guard.IsKnownEntryPoint(e) {
 					continue
 				}
 				if deadIDs[e.ID] {
@@ -349,71 +350,6 @@ func matchesDeadTypeFilter(entityType, filter string) bool {
 	default:
 		return entityType == filter
 	}
-}
-
-// isKnownEntryPoint returns true if the entity is a known entry point or false positive.
-// These are symbols that appear to have no callers but are actually used via:
-// - Go runtime (init functions)
-// - Cobra command registration (run* handlers)
-// - Local variables incorrectly parsed as package-level symbols
-func isKnownEntryPoint(e *store.Entity) bool {
-	name := e.Name
-	entityType := strings.ToLower(e.EntityType)
-
-	// init() and main() functions are runtime entry points
-	if (name == "init" || name == "main") && (entityType == "function" || entityType == "func") {
-		return true
-	}
-
-	// Cobra command handlers: run*, Run* functions in cmd package
-	if strings.Contains(e.FilePath, "/cmd/") {
-		if strings.HasPrefix(name, "run") || strings.HasPrefix(name, "Run") {
-			if entityType == "function" || entityType == "func" {
-				return true
-			}
-		}
-	}
-
-	// Skip local variables that were incorrectly parsed as constants
-	// These typically have very short line spans (single line) and common variable names
-	if entityType == "constant" || entityType == "const" || entityType == "var" || entityType == "variable" {
-		// Single-line "constants" with common local variable names are likely false positives
-		isSingleLine := e.LineEnd == nil || *e.LineEnd == e.LineStart
-		if isSingleLine && isCommonLocalVarName(name) {
-			return true
-		}
-	}
-
-	return false
-}
-
-// isCommonLocalVarName returns true for names that are commonly used as local variables
-func isCommonLocalVarName(name string) bool {
-	commonNames := map[string]bool{
-		"err": true, "ctx": true, "ok": true, "i": true, "j": true, "k": true,
-		"n": true, "s": true, "b": true, "r": true, "w": true,
-		"buf": true, "tmp": true, "result": true, "results": true,
-		"data": true, "out": true, "in": true, "stdin": true, "stdout": true, "stderr": true,
-		"args": true, "opts": true, "cfg": true, "config": true,
-		"req": true, "resp": true, "res": true, "cmd": true,
-		"db": true, "tx": true, "rows": true, "row": true,
-		"file": true, "f": true, "path": true, "dir": true,
-		"name": true, "id": true, "ids": true, "key": true, "val": true, "value": true,
-		"msg": true, "line": true, "lines": true, "text": true,
-		"count": true, "total": true, "sum": true, "len": true,
-		"start": true, "end": true, "idx": true, "index": true,
-		"item": true, "items": true, "elem": true, "entry": true, "entries": true,
-		"node": true, "nodes": true, "child": true, "children": true, "parent": true,
-		"src": true, "dst": true, "old": true, "new": true,
-		"matched": true, "found": true, "exists": true, "done": true,
-		"wg": true, "mu": true, "lock": true, "ch": true,
-		"t": true, "v": true, "x": true, "y": true, "z": true,
-		// Cortex-specific common locals
-		"entities": true, "entity": true, "deps": true, "metrics": true,
-		"storeDB": true, "cxDir": true, "baseDir": true, "filePath": true,
-		"beadsDir": true, "jsonlPath": true,
-	}
-	return commonNames[name]
 }
 
 // assignDeadChains groups dead items into chains based on call relationships.

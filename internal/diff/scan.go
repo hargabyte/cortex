@@ -1,0 +1,118 @@
+package diff
+
+import (
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+
+	"github.com/anthropics/cx/internal/config"
+	"github.com/anthropics/cx/internal/exclude"
+	"github.com/anthropics/cx/internal/extract"
+	"github.com/anthropics/cx/internal/parser"
+	"github.com/anthropics/cx/internal/store"
+)
+
+type ScanChange struct {
+	Path   string `json:"path"`
+	Status string `json:"status"`
+	Before string `json:"before,omitempty"`
+	After  string `json:"after,omitempty"`
+}
+
+// CompareScan compares the filesystem with the last scan, independently of Git.
+// A non-nil selection checks only the files in an impact analysis.
+func CompareScan(root string, db *store.Store, filter string, selection map[string]bool, detailed bool) ([]ScanChange, int, error) {
+	entries, err := db.GetAllFileEntries()
+	if err != nil {
+		return nil, 0, err
+	}
+	if len(entries) == 0 {
+		return nil, 0, fmt.Errorf("no scan data found: run 'cx scan' first")
+	}
+	if filter != "" && !filepath.IsLocal(filter) {
+		return nil, 0, fmt.Errorf("expected a project-relative filter")
+	}
+	filter = filepath.ToSlash(filepath.Clean(filter))
+	match := func(path string) bool { return filter == "." || path == filter || strings.HasPrefix(path, filter+"/") }
+	hashes := map[string]string{}
+	paths := map[string]bool{}
+	for _, f := range entries {
+		hashes[f.FilePath] = f.ScanHash
+		if selection == nil && match(f.FilePath) {
+			paths[f.FilePath] = true
+		}
+	}
+	if selection != nil {
+		paths = selection
+	} else {
+		cfg, err := config.Load(root)
+		if err != nil {
+			return nil, 0, err
+		}
+		patterns := append(cfg.Scan.Exclude, exclude.DetectAutoExcludes(root).Directories...)
+		err = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			if d.IsDir() {
+				if path != root && exclude.Dir(path, root, patterns) {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			if !d.Type().IsRegular() || parser.LanguageFromExtension(filepath.Ext(path)) == "" || exclude.File(path, root, patterns) {
+				return nil
+			}
+			rel, err := filepath.Rel(root, path)
+			if err != nil {
+				return err
+			}
+			rel = filepath.ToSlash(rel)
+			if match(rel) {
+				paths[rel] = true
+			}
+			return nil
+		})
+		if err != nil {
+			return nil, 0, err
+		}
+	}
+	if len(paths) == 0 && filter != "." {
+		return nil, 0, fmt.Errorf("no source files match %q", filter)
+	}
+	dir, err := os.OpenRoot(root)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer dir.Close()
+	changes := []ScanChange{}
+	for path := range paths {
+		prev, known := hashes[path]
+		c := ScanChange{Path: path, Before: prev}
+		content, err := dir.ReadFile(path)
+		if os.IsNotExist(err) {
+			c.Status = "removed"
+		} else if err != nil {
+			return nil, 0, fmt.Errorf("check %s: %w", path, err)
+		} else {
+			c.After = extract.ComputeFileHash(content)
+			if known && prev == c.After {
+				continue
+			}
+			c.Status = "modified"
+			if !known {
+				c.Status = "added"
+			}
+		}
+		if !detailed {
+			c.Before = ""
+			c.After = ""
+		}
+		changes = append(changes, c)
+	}
+	sort.Slice(changes, func(i, j int) bool { return changes[i].Path < changes[j].Path })
+	return changes, len(paths), nil
+}

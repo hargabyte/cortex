@@ -31,7 +31,7 @@ var rootCmd = &cobra.Command{
 	Short: "Context graph CLI for codebase analysis",
 	Long: `cx is a codebase context tool that builds and queries a graph of code entities.
 
-Five commands cover everything:
+Start with a task or a file. Run cx setup to preview project instructions.
 
   cx [target]       Understand code (auto-detects entity/file/query)
   cx find <pattern> Search and discover entities
@@ -40,7 +40,10 @@ Five commands cover everything:
   cx call           Machine gateway (MCP tools)
 
 The bare 'cx' command auto-detects what you need:
-  cx                           Session recovery context
+  cx                           Index status and suggested commands
+  cx "fix login failures"      Get focused context and next actions
+  cx --for-agents              Compact JSON startup guide
+  cx --help --for-agents       Full CLI schema
   cx LoginUser                 Show entity details
   cx src/auth/login.go         Safety check on file
   cx --smart "add auth"        Smart context for task
@@ -58,17 +61,26 @@ For advanced trace/blame flags, use the full command:
 Global Flags:
   --format    Output format: yaml (default) | json | cgf (deprecated)
   --density   Output detail level: sparse | medium (default) | dense | smart`,
-	Version:      Version,
-	SilenceUsage: true, // Don't dump usage text on errors — just print the error
+	Version:       Version,
+	SilenceErrors: true,
+	SilenceUsage:  true, // Don't dump usage text on errors — just print the error
 	// Allow bare args for auto-detection (entity names, file paths)
 	Args: cobra.ArbitraryArgs,
 	RunE: runCx,
 }
 
+// commandExit lets command cleanup run before the process exits.
+type commandExit int
+
+func (e commandExit) Error() string { return fmt.Sprintf("exit status %d", e) }
+
 // Execute adds all child commands to the root command and sets flags appropriately.
 // This is called by main.main(). It only needs to happen once to the rootCmd.
 func Execute() {
 	if err := rootCmd.Execute(); err != nil {
+		if code, ok := err.(commandExit); ok {
+			os.Exit(int(code))
+		}
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
@@ -81,7 +93,7 @@ func init() {
 	rootCmd.PersistentFlags().StringVar(&configPath, "config", "", "Path to config file (default: .cx/config.yaml)")
 	rootCmd.PersistentFlags().StringVar(&outputFormat, "format", "yaml", "Output format (yaml|json|jsonl|cgf)")
 	rootCmd.PersistentFlags().StringVar(&outputDensity, "density", "medium", "Output density (sparse|medium|dense|smart)")
-	rootCmd.Flags().BoolVar(&forAgents, "for-agents", false, "Output machine-readable capability discovery JSON")
+	rootCmd.Flags().BoolVar(&forAgents, "for-agents", false, "Compact startup JSON (add --help for the full schema)")
 
 	// Set custom help function to intercept --for-agents flag
 	originalHelp := rootCmd.HelpFunc()

@@ -1,11 +1,18 @@
 package daemon
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
 )
+
+// A test executable is not the cx binary. Starting it with daemon arguments
+// would rerun the entire suite recursively.
+func init() {
+	startDaemonProcess = func(EnsureDaemonOptions) error { return errors.New("daemon unavailable in tests") }
+}
 
 func TestDefaultEnsureDaemonOptions(t *testing.T) {
 	opts := DefaultEnsureDaemonOptions()
@@ -364,8 +371,7 @@ func TestEnsureDaemonWithoutFallback(t *testing.T) {
 
 func TestEnsureDaemonChildGuard(t *testing.T) {
 	// Set the env var that marks us as a daemon child
-	os.Setenv("CX_DAEMON_CHILD", "1")
-	defer os.Unsetenv("CX_DAEMON_CHILD")
+	t.Setenv("CX_DAEMON_CHILD", "1")
 
 	// With fallback: should return fallback immediately
 	result, err := EnsureDaemon(EnsureDaemonOptions{WithFallback: true})

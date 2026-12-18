@@ -1,6 +1,24 @@
 # Command Reference
 
-Complete reference for all Cortex (cx) commands.
+## Starting a task
+
+| Command | Purpose |
+|---------|---------|
+| `cx` | Show the selected project and a suggested command |
+| `cx --for-agents` | Get compact JSON without opening Dolt |
+| `cx --help --for-agents` | Discover commands, flags and examples |
+| `cx --full` | Open the index and report graph counts |
+| `cx "fix login failures" --budget 1200` | Find entry points and follow the suggested actions |
+| `cx --for src/auth.go` | Inspect a path and related symbols |
+| `cx check` | Inspect the staged Git snapshot |
+| `cx check --all` | Check staged and unstaged snapshots separately |
+| `cx call --list context` | Inspect one tool schema without an index |
+| `cx call --pipe` | Send one JSON object per line, using the `tool` and `args` in a suggested action |
+| `cx setup --target both` | Preview a reminder for AGENTS.md and CLAUDE.md in the current directory |
+
+Apply the reminder with `--write`. To remove the managed block, use `cx setup --target both --remove --write`. Run `cx scan` when the project has no index. Run `cx scan --incremental` after checking changes against the previous scan.
+
+The budget is an estimate for included entities. Actions, warnings and formatting also consume tokens.
 
 ## Context Assembly
 

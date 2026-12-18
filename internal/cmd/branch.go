@@ -223,14 +223,13 @@ func deleteBranch(cmd *cobra.Command, st *store.Store, name string) error {
 }
 
 func checkoutBranch(cmd *cobra.Command, st *store.Store, name string) error {
-	db := st.DB()
 
 	// Validate branch name
 	if !isValidBranchName(name) {
 		return fmt.Errorf("invalid branch name: %s", name)
 	}
 
-	_, err := db.Exec("CALL dolt_checkout(?)", name)
+	err := st.SelectBranch(name)
 	if err != nil {
 		if strings.Contains(err.Error(), "not found") || strings.Contains(err.Error(), "does not exist") {
 			return fmt.Errorf("branch '%s' not found", name)

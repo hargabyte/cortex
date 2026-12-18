@@ -121,7 +121,6 @@ type Daemon struct {
 	config Config
 
 	// Core components
-	store       *store.Store
 	graph       *graph.Graph
 	socket      *Socket
 	projectRoot string
@@ -241,12 +240,15 @@ func (d *Daemon) Start() error {
 		d.mu.Unlock()
 		return fmt.Errorf("open store: %w", err)
 	}
-	d.store = storeDB
 
 	// Build graph
 	g, err := graph.BuildFromStore(storeDB)
+	// The daemon keeps the in-memory graph. Release Dolt for CLI and MCP clients.
+	closeErr := storeDB.Close()
+	if closeErr != nil && err == nil {
+		err = closeErr
+	}
 	if err != nil {
-		d.store.Close()
 		d.mu.Unlock()
 		return fmt.Errorf("build graph: %w", err)
 	}
@@ -327,11 +329,6 @@ func (d *Daemon) cleanup() {
 	if d.socket != nil {
 		d.socket.Stop()
 		d.socket = nil
-	}
-
-	if d.store != nil {
-		d.store.Close()
-		d.store = nil
 	}
 
 	d.graph = nil
@@ -484,7 +481,7 @@ func (d *Daemon) GetStatus() Status {
 		SocketPath:  d.config.SocketPath,
 		ProjectRoot: d.projectRoot,
 		IdleTimeout: d.config.IdleTimeout,
-		GraphFresh:  true, // Will be updated when incremental scanning is implemented
+		GraphFresh:  false, // A cached graph has not been checked against the current files.
 	}
 
 	if status.Running {
@@ -501,11 +498,8 @@ func (d *Daemon) GetStatus() Status {
 			status.TimeUntilShutdown = remaining
 		}
 
-		// Get entity count from store if available
-		if d.store != nil {
-			if count, err := d.store.CountEntities(store.EntityFilter{}); err == nil {
-				status.EntityCount = count
-			}
+		if d.graph != nil {
+			status.EntityCount = d.graph.NodeCount()
 		}
 	}
 
@@ -558,16 +552,4 @@ func writePIDFile(path string, pid int) error {
 	}
 
 	return os.WriteFile(path, []byte(fmt.Sprintf("%d", pid)), 0644)
-}
-
-// isProcessRunning checks if a process with the given PID is running.
-func isProcessRunning(pid int) bool {
-	proc, err := os.FindProcess(pid)
-	if err != nil {
-		return false
-	}
-
-	// On Unix, FindProcess always succeeds; send signal 0 to check if process exists
-	err = proc.Signal(syscall.Signal(0))
-	return err == nil
 }

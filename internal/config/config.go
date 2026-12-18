@@ -68,9 +68,11 @@ var ErrInvalidConfig = errors.New("invalid configuration")
 // the directory tree. If no config is found, returns defaults.
 func Load(workDir string) (*Config, error) {
 	configDir, err := FindConfigDir(workDir)
-	if err != nil {
-		// No config dir found, return defaults
+	if errors.Is(err, ErrConfigNotFound) {
 		return DefaultConfig(), nil
+	}
+	if err != nil {
+		return nil, err
 	}
 
 	configPath := filepath.Join(configDir, ConfigFileName)
@@ -113,12 +115,27 @@ func FindConfigDir(startDir string) (string, error) {
 		return "", fmt.Errorf("resolving path: %w", err)
 	}
 
+	home, _ := os.UserHomeDir()
 	currentDir := absDir
 	for {
+		// A user-wide .cx directory is not a fallback index for unrelated projects.
+		if currentDir == home && currentDir != absDir {
+			return "", ErrConfigNotFound
+		}
 		configDir := filepath.Join(currentDir, ConfigDirName)
 		info, err := os.Stat(configDir)
 		if err == nil && info.IsDir() {
 			return configDir, nil
+		}
+		if err != nil && !os.IsNotExist(err) {
+			return "", err
+		}
+
+		// Never load an unrelated index above a Git repository or linked worktree.
+		if _, err := os.Stat(filepath.Join(currentDir, ".git")); err == nil {
+			return "", ErrConfigNotFound
+		} else if !os.IsNotExist(err) {
+			return "", err
 		}
 
 		// Move to parent directory
@@ -129,6 +146,38 @@ func FindConfigDir(startDir string) (string, error) {
 		}
 		currentDir = parentDir
 	}
+}
+
+// ProjectRoot chooses where to put a new index. For a subtree outside Git
+// keep the command's working directory when it contains the scan target.
+func ProjectRoot(start string) (string, error) {
+	start, err := filepath.Abs(start)
+	if err != nil {
+		return "", err
+	}
+	if info, err := os.Stat(start); err != nil {
+		return "", err
+	} else if !info.IsDir() {
+		start = filepath.Dir(start)
+	}
+	for dir := start; ; dir = filepath.Dir(dir) {
+		if _, err := os.Stat(filepath.Join(dir, ".git")); err == nil {
+			return dir, nil
+		} else if !os.IsNotExist(err) {
+			return "", err
+		}
+		if filepath.Dir(dir) == dir {
+			break
+		}
+	}
+	cwd, err := os.Getwd()
+	if err != nil {
+		return "", err
+	}
+	if rel, err := filepath.Rel(cwd, start); err == nil && filepath.IsLocal(rel) {
+		return cwd, nil
+	}
+	return start, nil
 }
 
 // EnsureConfigDir creates the .cx directory if it doesn't exist.

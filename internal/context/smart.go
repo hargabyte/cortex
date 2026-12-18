@@ -12,6 +12,7 @@ import (
 
 	"github.com/anthropics/cx/internal/embeddings"
 	"github.com/anthropics/cx/internal/graph"
+	"github.com/anthropics/cx/internal/output"
 	"github.com/anthropics/cx/internal/store"
 )
 
@@ -82,6 +83,7 @@ type ExcludedEntity struct {
 
 // SmartContextResult contains the assembled smart context.
 type SmartContextResult struct {
+	Next             []output.Action   `yaml:"next,omitempty" json:"next,omitempty"`
 	Intent           *Intent           `yaml:"intent" json:"intent"`
 	EntryPoints      []*EntryPoint     `yaml:"entry_points" json:"entry_points"`
 	Relevant         []*RelevantEntity `yaml:"relevant_entities" json:"relevant_entities"`
@@ -264,11 +266,30 @@ func (sc *SmartContext) Assemble() (*SmartContextResult, error) {
 	if len(entryPoints) == 0 {
 		result.Warnings = append(result.Warnings,
 			"No entry points found for task description. Try more specific keywords.")
+		if len(intent.Keywords) > 0 {
+			result.Next = []output.Action{{Tool: "cx_find", Args: map[string]any{"pattern": intent.Keywords[0], "limit": 5}}}
+		}
 		return result, nil
 	}
 
 	// Step 3: Trace flow from entry points
 	relevantEntities, excluded := sc.traceFlow(entryPoints, intent)
+	// Never advertise an entry point that was excluded by the budget.
+	kept := make(map[string]bool)
+	for _, e := range relevantEntities {
+		kept[e.ID] = true
+	}
+	result.EntryPoints = nil
+	for _, ep := range entryPoints {
+		if kept[ep.ID] {
+			result.EntryPoints = append(result.EntryPoints, ep)
+		}
+	}
+	if len(result.EntryPoints) > 0 {
+		result.Next = NextActions(result.EntryPoints[0].Entity)
+	} else {
+		result.Warnings = append(result.Warnings, "Increase the budget to include the first match.")
+	}
 	result.Relevant = relevantEntities
 	result.Excluded = excluded
 
@@ -290,11 +311,9 @@ func ExtractIntent(description string) *Intent {
 	// Extract entity mentions (CamelCase or snake_case patterns) BEFORE lowercasing
 	intent.EntityMentions = extractEntityMentions(description)
 
-	// Normalize the description for keyword extraction
-	normalizedDesc := strings.ToLower(strings.TrimSpace(description))
-
-	// Extract keywords, separating identifier-like from generic
-	intent.Keywords, intent.IdentifierKeywords = extractKeywordsWithIdentifiers(normalizedDesc)
+	// Detect case before normalization. Identifiers also participate in text search.
+	intent.Keywords, intent.IdentifierKeywords = extractKeywordsWithIdentifiers(description)
+	intent.Keywords = append(intent.Keywords, intent.IdentifierKeywords...)
 
 	return intent
 }
@@ -427,31 +446,21 @@ func looksLikeIdentifier(word string) bool {
 	return hasUpper || hasUnderscore
 }
 
+var identifierWords = regexp.MustCompile(`[A-Za-z][A-Za-z0-9_]*`)
+var mixedCase = regexp.MustCompile(`[a-z][A-Z]`)
+
 // extractEntityMentions finds potential code entity names in the description.
 func extractEntityMentions(desc string) []string {
 	var mentions []string
 	seen := make(map[string]bool)
 
-	// Pattern for CamelCase identifiers
-	camelCase := regexp.MustCompile(`[A-Z][a-z]+(?:[A-Z][a-z]+)+`)
-
-	// Pattern for snake_case identifiers
-	snakeCase := regexp.MustCompile(`[a-z]+(?:_[a-z]+)+`)
-
-	// Pattern for code-like identifiers (e.g., handleLogin, processAPI)
-	codeLike := regexp.MustCompile(`[a-z]+[A-Z][a-zA-Z]*`)
-
-	// Find all matches
-	for _, pattern := range []*regexp.Regexp{camelCase, snakeCase, codeLike} {
-		matches := pattern.FindAllString(desc, -1)
-		for _, match := range matches {
-			if !seen[match] {
-				seen[match] = true
-				mentions = append(mentions, match)
-			}
+	// Match complete identifiers, never a suffix inside another identifier.
+	for _, word := range identifierWords.FindAllString(desc, -1) {
+		if !seen[word] && (strings.Contains(word, "_") || mixedCase.MatchString(word)) {
+			seen[word] = true
+			mentions = append(mentions, word)
 		}
 	}
-
 	return mentions
 }
 
@@ -459,6 +468,43 @@ func extractEntityMentions(desc string) []string {
 func (sc *SmartContext) findEntryPoints(intent *Intent) ([]*EntryPoint, error) {
 	var entryPoints []*EntryPoint
 	seenIDs := make(map[string]bool)
+
+	// Full-text relevance can be zero for a term present in every document
+	// (especially in a small project). Seed exact symbols before word search.
+	terms := append([]string{}, intent.EntityMentions...)
+	if len(intent.Keywords) <= 4 {
+		terms = append(terms, intent.Keywords...)
+	}
+	phrase := ""
+	if len(intent.Keywords) >= 2 {
+		phrase = strings.Join(intent.Keywords, "")
+	}
+	matchesPhrase := func(name string) bool {
+		return phrase != "" && strings.Contains(strings.ReplaceAll(strings.ToLower(name), "_", ""), phrase)
+	}
+	queried := map[string]bool{}
+	for _, term := range terms[:min(6, len(terms))] {
+		key := strings.ToLower(term)
+		if queried[key] {
+			continue
+		}
+		queried[key] = true
+		matches, err := sc.store.QueryEntities(store.EntityFilter{Name: term, Status: "active", Limit: 100})
+		if err != nil {
+			return nil, err
+		}
+		for _, e := range matches {
+			if seenIDs[e.ID] || e.EntityType == "import" || (!strings.EqualFold(e.Name, term) && !matchesPhrase(e.Name)) {
+				continue
+			}
+			seenIDs[e.ID] = true
+			entryPoints = append(entryPoints, &EntryPoint{
+				Entity: e, ID: e.ID, Name: e.Name, Type: e.EntityType,
+				Location: formatLocation(e), Relevance: 2,
+				Reason: "Exact symbol match: " + term, Source: SourceExplicitMention,
+			})
+		}
+	}
 
 	// First, search for explicitly mentioned entities
 	for _, mention := range intent.EntityMentions {
@@ -572,11 +618,28 @@ func (sc *SmartContext) findEntryPoints(intent *Intent) ([]*EntryPoint, error) {
 		}
 	}
 
+	// A whole phrase in a symbol (e.g. "session recovery" in
+	// runSessionRecovery) outranks matches on just one common word.
+	if phrase != "" {
+		for _, ep := range entryPoints {
+			if matchesPhrase(ep.Name) {
+				ep.Source = SourceExplicitMention
+				ep.Relevance = 3
+				ep.Reason = "Symbol matches: " + strings.Join(intent.Keywords, " ")
+			}
+		}
+	}
 	// Sort by relevance
-	sort.Slice(entryPoints, func(i, j int) bool {
+	sort.SliceStable(entryPoints, func(i, j int) bool {
+		if (entryPoints[i].Source == SourceExplicitMention) != (entryPoints[j].Source == SourceExplicitMention) {
+			return entryPoints[i].Source == SourceExplicitMention
+		}
 		// Keystones first, then by relevance
 		if entryPoints[i].IsKeystone != entryPoints[j].IsKeystone {
 			return entryPoints[i].IsKeystone
+		}
+		if entryPoints[i].Relevance == entryPoints[j].Relevance {
+			return entryPoints[i].ID < entryPoints[j].ID
 		}
 		return entryPoints[i].Relevance > entryPoints[j].Relevance
 	})
@@ -598,7 +661,9 @@ func mergeEntryPoints(keywordEPs, semanticEPs []*EntryPoint) []*EntryPoint {
 	// Add keyword entry points first
 	for _, ep := range keywordEPs {
 		epCopy := *ep
-		epCopy.Source = SourceKeywordMatch
+		if ep.Source != SourceExplicitMention {
+			epCopy.Source = SourceKeywordMatch
+		}
 		epCopy.KeywordScore = ep.Relevance
 		merged[ep.ID] = &epCopy
 	}
@@ -606,6 +671,9 @@ func mergeEntryPoints(keywordEPs, semanticEPs []*EntryPoint) []*EntryPoint {
 	// Merge semantic entry points
 	for _, ep := range semanticEPs {
 		if existing, ok := merged[ep.ID]; ok {
+			if existing.Source == SourceExplicitMention {
+				continue
+			}
 			// Entity found by both - combine scores
 			existing.Source = SourceHybridMatch
 			existing.SemanticScore = ep.SemanticScore
@@ -685,8 +753,14 @@ func applyHybridScoring(entryPoints []*EntryPoint, weights HybridWeights) []*Ent
 
 	// Sort by final relevance score, with keystones having priority
 	sort.Slice(entryPoints, func(i, j int) bool {
+		if (entryPoints[i].Source == SourceExplicitMention) != (entryPoints[j].Source == SourceExplicitMention) {
+			return entryPoints[i].Source == SourceExplicitMention
+		}
 		if entryPoints[i].IsKeystone != entryPoints[j].IsKeystone {
 			return entryPoints[i].IsKeystone
+		}
+		if entryPoints[i].Relevance == entryPoints[j].Relevance {
+			return entryPoints[i].ID < entryPoints[j].ID
 		}
 		return entryPoints[i].Relevance > entryPoints[j].Relevance
 	})

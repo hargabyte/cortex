@@ -411,7 +411,7 @@ func extractModuleFromPath(filePath string) string {
 	if dir == "" || dir == "." {
 		return "_root"
 	}
-	return dir
+	return filepath.ToSlash(dir)
 }
 
 // inferLanguage infers the programming language from a file path.

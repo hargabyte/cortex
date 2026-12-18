@@ -6,6 +6,10 @@ on:
   pull_request:
     branches: [master, main]
 
+# Avoid a system ICU dependency in cross-platform binaries.
+env:
+  GOFLAGS: -tags=gms_pure_go
+
 permissions:
   contents: read
 
@@ -20,7 +24,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
-          go-version: '1.25'
+          go-version-file: go.mod
 
       - name: Cache Go modules
         uses: actions/cache@v4
@@ -51,7 +55,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
-          go-version: '1.25'
+          go-version-file: go.mod
 
       - name: Run go vet
         run: go vet ./...

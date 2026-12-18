@@ -288,8 +288,15 @@ type AffectedEntity struct {
 	Reason string `yaml:"reason" json:"reason"`
 }
 
+// Action can be sent directly to cx call --pipe or used as an MCP tool and arguments.
+type Action struct {
+	Tool string         `json:"tool" yaml:"tool"`
+	Args map[string]any `json:"args" yaml:"args"`
+}
+
 // ContextOutput represents context assembly results for cx context.
 type ContextOutput struct {
+	Next []Action `yaml:"next,omitempty" json:"next,omitempty"`
 	// Context contains metadata about the context query
 	Context *ContextMetadata `yaml:"context" json:"context"`
 
@@ -317,6 +324,7 @@ type ContextMetadata struct {
 
 // EntryPoint represents an entry point for a task.
 type EntryPoint struct {
+	ID string `yaml:"id,omitempty" json:"id,omitempty"`
 	// Type is the entity type
 	Type string `yaml:"type" json:"type"`
 
@@ -329,6 +337,7 @@ type EntryPoint struct {
 
 // RelevantEntity represents an entity relevant to a task.
 type RelevantEntity struct {
+	ID string `yaml:"id,omitempty" json:"id,omitempty"`
 	// Type is the entity type
 	Type string `yaml:"type" json:"type"`
 

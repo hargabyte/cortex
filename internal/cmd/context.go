@@ -2,14 +2,12 @@ package cmd
 
 import (
 	"fmt"
-	"os"
 	"path/filepath"
 	"sort"
 	"strings"
 
 	"github.com/anthropics/cx/internal/config"
 	"github.com/anthropics/cx/internal/context"
-	"github.com/anthropics/cx/internal/coverage"
 	"github.com/anthropics/cx/internal/diff"
 	"github.com/anthropics/cx/internal/graph"
 	"github.com/anthropics/cx/internal/integration"
@@ -467,7 +465,7 @@ func runContext(cmd *cobra.Command, args []string) error {
 
 			// Add coverage data if --with-coverage flag is set
 			if contextWithCoverage {
-				addCoverageToRelevantEntity(relEntity, entry.entity.ID, entry.pageRank, storeDB)
+				context.AddCoverageToRelevantEntity(relEntity, entry.entity.ID, entry.pageRank, storeDB)
 			}
 
 			contextOut.Relevant[entry.entity.Name] = relEntity
@@ -758,211 +756,10 @@ func runForContext(cmd *cobra.Command, target string) error {
 		return fmt.Errorf("failed to build graph: %w", err)
 	}
 
-	// Resolve target entities based on type: file path, directory, entity ID, or glob
-	rootEntities, err := resolveForTarget(storeDB, target)
+	contextOut, err := context.ForTarget(storeDB, g, target, contextMaxTokens, density, contextWithCoverage)
 	if err != nil {
 		return err
 	}
-	if len(rootEntities) == 0 {
-		return fmt.Errorf("no entities found for target: %s", target)
-	}
-
-	// Collect root entity IDs
-	rootIDs := make(map[string]bool, len(rootEntities))
-	for _, e := range rootEntities {
-		rootIDs[e.ID] = true
-	}
-
-	// Detect if this is a broad target (directory/glob with many entities)
-	// For broad targets, skip expensive per-entity expansion and just return roots
-	isBroadTarget := len(rootEntities) > 50
-
-	// Priority buckets for neighborhood expansion
-	type bucketEntry struct {
-		entity   *store.Entity
-		reason   string
-		priority int // 1=root, 2=callers, 3=callees, 4=tests, 5=siblings
-	}
-
-	var entries []bucketEntry
-
-	// Priority 1: entities in the target
-	for _, e := range rootEntities {
-		entries = append(entries, bucketEntry{entity: e, reason: "Target entity", priority: 1})
-	}
-
-	seen := make(map[string]bool)
-	for _, e := range rootEntities {
-		seen[e.ID] = true
-	}
-
-	// For broad targets, limit neighborhood expansion to the most important root entities
-	expandEntities := rootEntities
-	if isBroadTarget {
-		// Only expand neighborhood for top 20 entities by name (functions/methods, not imports/constants)
-		var significant []*store.Entity
-		for _, e := range rootEntities {
-			if e.EntityType == "function" || e.EntityType == "method" || e.EntityType == "type" {
-				significant = append(significant, e)
-			}
-		}
-		if len(significant) > 20 {
-			significant = significant[:20]
-		}
-		expandEntities = significant
-	}
-
-	// Priority 2: direct callers (predecessors — what calls into these entities)
-	for _, e := range expandEntities {
-		for _, callerID := range g.Predecessors(e.ID) {
-			if seen[callerID] {
-				continue
-			}
-			seen[callerID] = true
-			caller, err := storeDB.GetEntity(callerID)
-			if err != nil || caller == nil || caller.Status != "active" {
-				continue
-			}
-			entries = append(entries, bucketEntry{entity: caller, reason: fmt.Sprintf("Calls %s", e.Name), priority: 2})
-		}
-	}
-
-	// Priority 3: direct callees (successors — what these entities call)
-	for _, e := range expandEntities {
-		for _, calleeID := range g.Successors(e.ID) {
-			if seen[calleeID] {
-				continue
-			}
-			seen[calleeID] = true
-			callee, err := storeDB.GetEntity(calleeID)
-			if err != nil || callee == nil || callee.Status != "active" {
-				continue
-			}
-			entries = append(entries, bucketEntry{entity: callee, reason: fmt.Sprintf("Called by %s", e.Name), priority: 3})
-		}
-	}
-
-	// Priority 4: related tests — find test entities in the same or _test file
-	// Skip for broad targets (tests are likely already in the root set)
-	if !isBroadTarget {
-		for _, e := range expandEntities {
-			testEntities := findRelatedTests(storeDB, e)
-			for _, te := range testEntities {
-				if seen[te.ID] {
-					continue
-				}
-				seen[te.ID] = true
-				entries = append(entries, bucketEntry{entity: te, reason: fmt.Sprintf("Tests %s", e.Name), priority: 4})
-			}
-		}
-	}
-
-	// Priority 5: sibling context — other entities in same package/directory sharing types
-	// Skip for broad targets (siblings are already in the root set)
-	if !isBroadTarget {
-		siblingFiles := make(map[string]bool)
-		for _, e := range rootEntities {
-			dir := filepath.Dir(e.FilePath)
-			siblingFiles[dir] = true
-		}
-		for dir := range siblingFiles {
-			siblings, err := storeDB.QueryEntities(store.EntityFilter{
-				FilePath: dir + "/",
-				Status:   "active",
-			})
-			if err != nil {
-				continue
-			}
-			for _, sib := range siblings {
-				if seen[sib.ID] {
-					continue
-				}
-				seen[sib.ID] = true
-				entries = append(entries, bucketEntry{entity: sib, reason: "Sibling in same package", priority: 5})
-			}
-		}
-	}
-
-	// Apply token budget with priority ordering
-	tokensUsed := 0
-	var kept []bucketEntry
-	var warnings []string
-
-	// Sort by priority
-	sort.Slice(entries, func(i, j int) bool {
-		if entries[i].priority != entries[j].priority {
-			return entries[i].priority < entries[j].priority
-		}
-		return entries[i].entity.Name < entries[j].entity.Name
-	})
-
-	dropped := 0
-	for _, be := range entries {
-		tokens := estimateTokensForEntity(be.entity, density)
-		if tokensUsed+tokens > contextMaxTokens && be.priority > 1 {
-			dropped++
-			continue
-		}
-		tokensUsed += tokens
-		kept = append(kept, be)
-	}
-	if dropped > 0 {
-		warnings = append(warnings, fmt.Sprintf("Dropped %d entries to fit budget (%d tokens)", dropped, contextMaxTokens))
-	}
-
-	// Build output
-	contextOut := &output.ContextOutput{
-		Context: &output.ContextMetadata{
-			Target:     target,
-			Budget:     contextMaxTokens,
-			TokensUsed: tokensUsed,
-		},
-		EntryPoints: make(map[string]*output.EntryPoint),
-		Relevant:    make(map[string]*output.RelevantEntity),
-		Excluded:    make(map[string]string),
-	}
-
-	for _, be := range kept {
-		location := formatStoreLocation(be.entity)
-		entType := mapStoreEntityTypeToString(be.entity.EntityType)
-
-		if be.priority == 1 {
-			contextOut.EntryPoints[be.entity.Name] = &output.EntryPoint{
-				Type:     entType,
-				Location: location,
-			}
-		}
-
-		relevance := "medium"
-		if be.priority <= 2 {
-			relevance = "high"
-		} else if be.priority >= 5 {
-			relevance = "low"
-		}
-
-		relEntity := &output.RelevantEntity{
-			Type:      entType,
-			Location:  location,
-			Relevance: relevance,
-			Reason:    be.reason,
-		}
-
-		if contextWithCoverage {
-			m, _ := storeDB.GetMetrics(be.entity.ID)
-			pr := 0.0
-			if m != nil {
-				pr = m.PageRank
-			}
-			addCoverageToRelevantEntity(relEntity, be.entity.ID, pr, storeDB)
-		}
-
-		contextOut.Relevant[be.entity.Name] = relEntity
-	}
-
-	for _, w := range warnings {
-		contextOut.Excluded["[budget-pruned]"] = w
-	}
-
 	formatter, err := output.GetFormatter(format)
 	if err != nil {
 		return fmt.Errorf("failed to get formatter: %w", err)
@@ -971,136 +768,11 @@ func runForContext(cmd *cobra.Command, target string) error {
 	return formatter.FormatToWriter(cmd.OutOrStdout(), contextOut, density)
 }
 
-// resolveForTarget resolves a --for target to a list of entities.
-// Accepts file paths, directory paths (with trailing /), entity IDs, and globs.
-func resolveForTarget(storeDB *store.Store, target string) ([]*store.Entity, error) {
-	// Check if it's an entity ID
-	if strings.HasPrefix(target, "sa-") {
-		e, err := storeDB.GetEntity(target)
-		if err != nil {
-			return nil, fmt.Errorf("entity not found: %s", target)
-		}
-		return []*store.Entity{e}, nil
-	}
-
-	// Check if it's a directory (ends with / or is a directory)
-	isDir := strings.HasSuffix(target, "/")
-	if !isDir {
-		info, err := os.Stat(target)
-		if err == nil && info.IsDir() {
-			isDir = true
-			target = target + "/"
-		}
-	}
-
-	// Check for glob pattern
-	if strings.ContainsAny(target, "*?[") {
-		return resolveGlobTarget(storeDB, target)
-	}
-
-	// File or directory path query
-	entities, err := storeDB.QueryEntities(store.EntityFilter{
-		FilePath: target,
-		Status:   "active",
-	})
-	if err != nil {
-		return nil, fmt.Errorf("failed to query entities: %w", err)
-	}
-
-	// If no entities found with prefix match, try suffix match
-	if len(entities) == 0 && !isDir {
-		entities, err = storeDB.QueryEntities(store.EntityFilter{
-			FilePathSuffix: target,
-			Status:         "active",
-		})
-		if err != nil {
-			return nil, fmt.Errorf("failed to query entities: %w", err)
-		}
-	}
-
-	return entities, nil
-}
-
-// resolveGlobTarget resolves glob patterns to entities.
-func resolveGlobTarget(storeDB *store.Store, pattern string) ([]*store.Entity, error) {
-	// Get all file entries and match against glob
-	files, err := storeDB.GetAllFileEntries()
-	if err != nil {
-		return nil, fmt.Errorf("failed to get file entries: %w", err)
-	}
-
-	var allEntities []*store.Entity
-	for _, f := range files {
-		matched, _ := filepath.Match(pattern, f.FilePath)
-		if !matched {
-			continue
-		}
-		entities, err := storeDB.QueryEntities(store.EntityFilter{
-			FilePath: f.FilePath,
-			Status:   "active",
-		})
-		if err != nil {
-			continue
-		}
-		allEntities = append(allEntities, entities...)
-	}
-	return allEntities, nil
-}
-
-// findRelatedTests finds test entities related to a given entity.
-func findRelatedTests(storeDB *store.Store, e *store.Entity) []*store.Entity {
-	// Look for _test file in same directory
-	dir := filepath.Dir(e.FilePath)
-	base := filepath.Base(e.FilePath)
-	ext := filepath.Ext(base)
-	nameNoExt := strings.TrimSuffix(base, ext)
-
-	testFile := filepath.Join(dir, nameNoExt+"_test"+ext)
-
-	testEntities, err := storeDB.QueryEntities(store.EntityFilter{
-		FilePath: testFile,
-		Status:   "active",
-	})
-	if err != nil || len(testEntities) == 0 {
-		// Try broader: any _test file in same directory
-		allInDir, err := storeDB.QueryEntities(store.EntityFilter{
-			FilePath: dir + "/",
-			Status:   "active",
-		})
-		if err != nil {
-			return nil
-		}
-		var tests []*store.Entity
-		for _, ent := range allInDir {
-			if strings.Contains(ent.FilePath, "_test") &&
-				strings.Contains(strings.ToLower(ent.Name), strings.ToLower(e.Name)) {
-				tests = append(tests, ent)
-			}
-		}
-		return tests
-	}
-
-	return testEntities
-}
-
-// estimateTokensForEntity estimates tokens for a single entity at given density.
-func estimateTokensForEntity(e *store.Entity, density output.Density) int {
-	base := 10
-	nameTokens := len(strings.Fields(e.Name)) + 2
-	switch density {
-	case output.DensitySparse:
-		return base + nameTokens + 5
-	case output.DensityDense:
-		sigTokens := len(strings.Fields(e.Signature))
-		return base + nameTokens + sigTokens + 35
-	default: // medium, smart
-		sigTokens := len(strings.Fields(e.Signature)) + 5
-		return base + nameTokens + sigTokens + 10
-	}
-}
-
 // runSmartContext handles the --smart flag for intent-aware context assembly.
 func runSmartContext(cmd *cobra.Command, taskDescription string) error {
+	if contextMaxTokens <= 0 {
+		return fmt.Errorf("budget must be positive")
+	}
 	// Parse format and density
 	format, err := output.ParseFormat(outputFormat)
 	if err != nil {
@@ -1137,6 +809,7 @@ func runSmartContext(cmd *cobra.Command, taskDescription string) error {
 	opts.Depth = contextDepth
 
 	sc := context.NewSmartContext(storeDB, g, opts)
+	defer sc.Close()
 
 	// Assemble context
 	result, err := sc.Assemble()
@@ -1158,6 +831,7 @@ func runSmartContext(cmd *cobra.Command, taskDescription string) error {
 
 // SmartContextOutput represents the output structure for smart context.
 type SmartContextOutput struct {
+	Next         []output.Action                   `yaml:"next,omitempty" json:"next,omitempty"`
 	Intent       *SmartContextIntent               `yaml:"intent" json:"intent"`
 	EntryPoints  map[string]*output.EntryPoint     `yaml:"entry_points" json:"entry_points"`
 	Relevant     map[string]*output.RelevantEntity `yaml:"relevant_entities" json:"relevant_entities"`
@@ -1176,7 +850,7 @@ type SmartContextIntent struct {
 
 // buildSmartContextOutput converts SmartContextResult to output format.
 func buildSmartContextOutput(result *context.SmartContextResult, density output.Density, storeDB *store.Store) *SmartContextOutput {
-	out := &SmartContextOutput{
+	out := &SmartContextOutput{Next: result.Next,
 		EntryPoints:  make(map[string]*output.EntryPoint),
 		Relevant:     make(map[string]*output.RelevantEntity),
 		Excluded:     make(map[string]string),
@@ -1200,7 +874,11 @@ func buildSmartContextOutput(result *context.SmartContextResult, density output.
 		if ep.IsKeystone {
 			note = "[keystone] " + note
 		}
-		out.EntryPoints[ep.Name] = &output.EntryPoint{
+		key := ep.Name
+		if out.EntryPoints[key] != nil {
+			key += "@" + ep.Location
+		}
+		out.EntryPoints[key] = &output.EntryPoint{ID: ep.ID,
 			Type:     ep.Type,
 			Location: ep.Location,
 			Note:     note,
@@ -1222,7 +900,7 @@ func buildSmartContextOutput(result *context.SmartContextResult, density output.
 		}
 
 		relEntity := &output.RelevantEntity{
-			Type:      re.Type,
+			ID: re.ID, Type: re.Type,
 			Location:  re.Location,
 			Relevance: relevance,
 			Reason:    reason,
@@ -1230,10 +908,14 @@ func buildSmartContextOutput(result *context.SmartContextResult, density output.
 
 		// Add coverage data if --with-coverage flag is set
 		if contextWithCoverage {
-			addCoverageToRelevantEntity(relEntity, re.ID, re.PageRank, storeDB)
+			context.AddCoverageToRelevantEntity(relEntity, re.ID, re.PageRank, storeDB)
 		}
 
-		out.Relevant[re.Name] = relEntity
+		key := re.Name
+		if out.Relevant[key] != nil {
+			key += "@" + re.Location
+		}
+		out.Relevant[key] = relEntity
 	}
 
 	// Convert excluded entities
@@ -1244,240 +926,6 @@ func buildSmartContextOutput(result *context.SmartContextResult, density output.
 	return out
 }
 
-// addCoverageToRelevantEntity adds coverage data to a RelevantEntity.
-// It retrieves coverage information from the database and sets the Coverage
-// and CoverageWarning fields on the entity.
-func addCoverageToRelevantEntity(relEntity *output.RelevantEntity, entityID string, pageRank float64, storeDB *store.Store) {
-	cov, err := coverage.GetEntityCoverage(storeDB, entityID)
-	if err != nil {
-		// No coverage data available for this entity
-		return
-	}
-
-	// Set coverage percentage
-	relEntity.Coverage = fmt.Sprintf("%.1f%%", cov.CoveragePercent)
-
-	// Check if this is a keystone with low coverage (< 50%)
-	// Keystones are entities with PageRank >= 0.15 or high importance
-	isKeystone := pageRank >= 0.15
-	if isKeystone && cov.CoveragePercent < 50.0 {
-		relEntity.CoverageWarning = "Keystone below 50% - add tests before modifying"
-	}
-}
-
-// runSessionRecovery outputs essential Cortex workflow context for AI agents.
-// This is the no-arg behavior of `cx context` (previously `cx prime`).
-func runSessionRecovery(cmd *cobra.Command) error {
-	// Check for custom PRIME.md override
-	cwd, _ := os.Getwd()
-	customPath := filepath.Join(cwd, ".cx", "PRIME.md")
-	if content, err := os.ReadFile(customPath); err == nil {
-		fmt.Fprint(cmd.OutOrStdout(), string(content))
-		return nil
-	}
-
-	// Get database info if available
-	dbInfo := getSessionRecoveryDBInfo()
-
-	// Output the session recovery context
-	fmt.Fprint(cmd.OutOrStdout(), generateSessionRecoveryContent(dbInfo, contextFull))
-	return nil
-}
-
-// sessionRecoveryDBStats holds database statistics for session recovery output
-type sessionRecoveryDBStats struct {
-	exists       bool
-	path         string
-	entities     int
-	active       int
-	archived     int
-	dependencies int
-	files        int
-}
-
-func getSessionRecoveryDBInfo() sessionRecoveryDBStats {
-	cwd, err := os.Getwd()
-	if err != nil {
-		return sessionRecoveryDBStats{}
-	}
-
-	cxDir := filepath.Join(cwd, ".cx")
-
-	// Check if .cx directory exists (don't auto-create)
-	if _, err := os.Stat(cxDir); os.IsNotExist(err) {
-		return sessionRecoveryDBStats{exists: false}
-	}
-
-	dbPath := filepath.Join(cxDir, "cortex.db")
-	if _, err := os.Stat(dbPath); os.IsNotExist(err) {
-		return sessionRecoveryDBStats{exists: false}
-	}
-
-	s, err := store.Open(cxDir)
-	if err != nil {
-		return sessionRecoveryDBStats{exists: true, path: dbPath}
-	}
-	defer s.Close()
-
-	stats := sessionRecoveryDBStats{
-		exists: true,
-		path:   dbPath,
-	}
-
-	// Get entity counts using store methods
-	stats.active, _ = s.CountEntities(store.EntityFilter{Status: "active"})
-	stats.archived, _ = s.CountEntities(store.EntityFilter{Status: "archived"})
-	stats.entities = stats.active + stats.archived
-	stats.dependencies, _ = s.CountDependencies()
-	stats.files, _ = s.CountFileIndex()
-
-	return stats
-}
-
-func generateSessionRecoveryContent(stats sessionRecoveryDBStats, full bool) string {
-	content := `# Cortex (cx) Workflow Context
-
-> **Context Recovery**: Run ` + "`cx context`" + ` after compaction, clear, or new session
-
-## Status
-`
-
-	if stats.exists {
-		content += fmt.Sprintf(`- **Database**: Initialized
-- **Entities**: %d active, %d archived
-- **Dependencies**: %d tracked
-- **Files indexed**: %d
-`, stats.active, stats.archived, stats.dependencies, stats.files)
-
-		// Add keystones if --full and we have entities
-		if full && stats.active > 0 {
-			content += getSessionRecoveryKeystonesSection(stats.path)
-		}
-	} else {
-		content += `- **Database**: Not initialized
-- Run ` + "`cx quickstart`" + ` to enable code graph (or ` + "`cx init && cx scan`" + `)
-`
-	}
-
-	content += `
-## Essential Commands
-
-` + "```bash" + `
-# Start of session
-cx                                          # This context (or cx context)
-
-# Before ANY coding task
-cx context --smart "<task>" --budget 8000   # Focused context
-
-# Before modifying code
-cx safe <file>                              # Full safety assessment
-cx safe <file> --quick                      # Just blast radius
-
-# Project overview
-cx map                                      # Skeleton (~10k tokens)
-cx find --keystones                         # Critical entities
-` + "```" + `
-
-## Discovery & Analysis
-
-| Command | Purpose |
-|---------|---------|
-| ` + "`cx find <name>`" + ` | Name search (--type=F/T/M, --exact) |
-| ` + "`cx find \"query\"`" + ` | Concept search (multi-word = FTS) |
-| ` + "`cx find --keystones`" + ` | Find critical entities |
-| ` + "`cx show <name>`" + ` | Entity details (--density dense) |
-| ` + "`cx show <name> --related`" + ` | Neighborhood (calls, callers) |
-| ` + "`cx show <name> --graph`" + ` | Dependencies (--hops N) |
-
-## Safety & Testing
-
-| Command | Purpose |
-|---------|---------|
-| ` + "`cx safe <file>`" + ` | Full safety check (impact + coverage + drift) |
-| ` + "`cx safe <file> --quick`" + ` | Just blast radius |
-| ` + "`cx safe --coverage`" + ` | Coverage gaps |
-| ` + "`cx safe --drift`" + ` | Check for staleness |
-| ` + "`cx test --diff --run`" + ` | Smart test selection |
-| ` + "`cx coverage import`" + ` | Import coverage.out |
-
-## Quick Patterns
-
-` + "```bash" + `
-# Understand codebase
-cx map && cx find --keystones --top 10
-
-# Before refactoring
-cx safe <file>
-
-# Smart testing
-cx test --diff --run
-
-# Find critical untested code
-cx safe --coverage --keystones-only
-` + "```" + `
-
-## Notes
-- Supports: Go, TypeScript, JavaScript, Java, Rust, Python
-- Run ` + "`cx scan`" + ` after major code changes
-- Run ` + "`cx help-agents`" + ` for full command reference
-`
-
-	return content
-}
-
-// getSessionRecoveryKeystonesSection returns a markdown section with top keystones
-func getSessionRecoveryKeystonesSection(dbPath string) string {
-	cxDir := filepath.Dir(dbPath)
-	s, err := store.Open(cxDir)
-	if err != nil {
-		return ""
-	}
-	defer s.Close()
-
-	// Get top 5 by PageRank
-	topMetrics, err := s.GetTopByPageRank(5)
-	if err != nil || len(topMetrics) == 0 {
-		return ""
-	}
-
-	content := "\n**Top Keystones:**\n"
-	for _, m := range topMetrics {
-		// Fetch entity details
-		e, err := s.GetEntity(m.EntityID)
-		if err != nil || e == nil {
-			continue
-		}
-
-		// Shorten the file path - keep last 2 components
-		shortPath := e.FilePath
-		parts := sessionRecoverySplitPath(shortPath)
-		if len(parts) > 2 {
-			shortPath = parts[len(parts)-2] + "/" + parts[len(parts)-1]
-		}
-		content += fmt.Sprintf("- `%s` (%s) @ %s:%d\n", e.Name, e.EntityType, shortPath, e.LineStart)
-	}
-
-	return content
-}
-
-// sessionRecoverySplitPath splits a path into components (works cross-platform)
-func sessionRecoverySplitPath(path string) []string {
-	var parts []string
-	for {
-		dir, file := filepath.Split(path)
-		if file != "" {
-			parts = append([]string{file}, parts...)
-		}
-		if dir == "" || dir == path {
-			break
-		}
-		path = filepath.Clean(dir)
-	}
-	return parts
-}
-
-// runDiffContext handles diff-based context assembly.
-// This provides context focused on uncommitted or staged changes.
 func runDiffContext(cmd *cobra.Command) error {
 	// Parse format and density
 	format, err := output.ParseFormat(outputFormat)

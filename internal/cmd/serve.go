@@ -53,27 +53,21 @@ var (
 
 func init() {
 	rootCmd.AddCommand(serveCmd)
+	adminServe := &cobra.Command{Use: "serve", Short: serveCmd.Short, Long: serveCmd.Long, Args: cobra.NoArgs, RunE: runServe}
+	adminCmd.AddCommand(adminServe)
+	for _, serveCmd := range []*cobra.Command{serveCmd, adminServe} {
 
-	serveCmd.Flags().StringVar(&serveTools, "tools", "", "Comma-separated list of tools to expose (default: all)")
-	serveCmd.Flags().BoolVar(&serveListTools, "list-tools", false, "Show available tools and exit")
+		serveCmd.Flags().StringVar(&serveTools, "tools", "", "Comma-separated list of tools to expose (default: all)")
+		serveCmd.Flags().BoolVar(&serveListTools, "list-tools", false, "Show available tools and exit")
+	}
 }
 
 func runServe(cmd *cobra.Command, args []string) error {
 	// Handle --list-tools
 	if serveListTools {
-		fmt.Println("Available MCP tools:")
-		fmt.Println()
-		fmt.Println("  cx_context   Smart context assembly for task-focused context")
-		fmt.Println("  cx_safe      Pre-flight safety check before modifying code")
-		fmt.Println("  cx_find      Search for entities by name pattern")
-		fmt.Println("  cx_show      Show detailed information about an entity")
-		fmt.Println("  cx_map       Project skeleton overview")
-		fmt.Println("  cx_diff      Show changes since last scan")
-		fmt.Println("  cx_impact    Analyze blast radius of changes")
-		fmt.Println("  cx_gaps      Find coverage gaps in critical code")
-		fmt.Println()
-		fmt.Println("Default tools:", strings.Join(mcp.DefaultTools, ", "))
-		fmt.Println("All tools:    ", strings.Join(mcp.AllTools, ", "))
+		for _, schema := range mcp.Schemas(mcp.AllTools) {
+			fmt.Printf("%-14s %s\n", schema.Name, schema.Description)
+		}
 		return nil
 	}
 

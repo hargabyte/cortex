@@ -5,6 +5,10 @@ on:
     tags:
       - 'v*'
 
+# Avoid a system ICU dependency in cross-platform binaries.
+env:
+  GOFLAGS: -tags=gms_pure_go
+
 permissions:
   contents: write
 
@@ -49,7 +53,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
-          go-version: '1.25'
+          go-version-file: go.mod
 
       - name: Install cross-compiler (Linux ARM64)
         if: matrix.goarch == 'arm64' && matrix.goos == 'linux'

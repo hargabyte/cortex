@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/anthropics/cx/internal/config"
+	cxcontext "github.com/anthropics/cx/internal/context"
 	"github.com/anthropics/cx/internal/coverage"
 	"github.com/anthropics/cx/internal/diff"
 	"github.com/anthropics/cx/internal/extract"
@@ -298,8 +299,15 @@ func runSafeFull(cmd *cobra.Command, target string) error {
 	enrichWithTagsSafe(affected, storeDB)
 
 	// === PHASE 3: Drift Detection ===
-	baseDir, _ := os.Getwd()
-	driftCount := detectDriftSafe(affected, storeDB, baseDir)
+	files := map[string]bool{}
+	for _, e := range affected {
+		files[e.entity.FilePath] = true
+	}
+	changes, _, err := diff.CompareScan(filepath.Dir(cxDir), storeDB, "", files, false)
+	if err != nil {
+		return err
+	}
+	driftCount := len(changes)
 
 	// === Build Output ===
 	safeOutput := buildSafeOutput(target, affected, cfg, driftCount)
@@ -357,23 +365,10 @@ func runSafeQuick(cmd *cobra.Command, target string) error {
 
 	// Find direct entities using shared resolution logic
 	var directEntries []*impactEntry
-	var entities []*store.Entity
-
-	if isFilePath(target) {
-		entities = resolveFilePathToEntities(target, storeDB)
-	} else {
-		entity, err := storeDB.GetEntity(target)
-		if err == nil && entity != nil {
-			entities = []*store.Entity{entity}
-		} else {
-			entities, _ = storeDB.QueryEntities(store.EntityFilter{
-				Name:   target,
-				Status: "active",
-				Limit:  10,
-			})
-		}
+	entities, err := cxcontext.ResolveForTarget(storeDB, target)
+	if err != nil {
+		return err
 	}
-
 	for _, e := range entities {
 		m, _ := storeDB.GetMetrics(e.ID)
 		var pr float64
@@ -1004,7 +999,7 @@ func runSafeInline(cmd *cobra.Command, target string) error {
 	// Find .cx directory
 	cxDir, err := config.FindConfigDir(".")
 	if err != nil {
-		return fmt.Errorf("cx not initialized: run 'cx init && cx scan' first")
+		return fmt.Errorf("cx not initialized: run 'cx scan' first")
 	}
 	projectRoot := filepath.Dir(cxDir)
 
@@ -1058,7 +1053,7 @@ func runSafeChanges(cmd *cobra.Command, args []string) error {
 	// Find .cx directory
 	cxDir, err := config.FindConfigDir(".")
 	if err != nil {
-		return fmt.Errorf("cx not initialized: run 'cx init && cx scan' first")
+		return fmt.Errorf("cx not initialized: run 'cx scan' first")
 	}
 	projectRoot := filepath.Dir(cxDir)
 
@@ -1241,130 +1236,16 @@ func runSafeChanges(cmd *cobra.Command, args []string) error {
 
 // findDirectEntitiesSafe finds entities that match the target (file or entity name)
 func findDirectEntitiesSafe(target string, storeDB *store.Store) ([]*safeEntity, error) {
+	entities, err := cxcontext.ResolveForTarget(storeDB, target)
+	if err != nil {
+		return nil, err
+	}
 	var results []*safeEntity
-
-	if isFilePath(target) {
-		entities := resolveFilePathToEntities(target, storeDB)
-		for _, e := range entities {
-			m, _ := storeDB.GetMetrics(e.ID)
-			results = append(results, &safeEntity{
-				entity:  e,
-				metrics: m,
-				direct:  true,
-				depth:   0,
-			})
-		}
-	} else {
-		// Try direct entity lookup first
-		entity, err := storeDB.GetEntity(target)
-		if err == nil && entity != nil {
-			m, _ := storeDB.GetMetrics(entity.ID)
-			results = append(results, &safeEntity{
-				entity:  entity,
-				metrics: m,
-				direct:  true,
-				depth:   0,
-			})
-		} else {
-			// Try name search
-			entities, err := storeDB.QueryEntities(store.EntityFilter{
-				Name:   target,
-				Status: "active",
-				Limit:  10,
-			})
-			if err == nil {
-				for _, e := range entities {
-					m, _ := storeDB.GetMetrics(e.ID)
-					results = append(results, &safeEntity{
-						entity:  e,
-						metrics: m,
-						direct:  true,
-						depth:   0,
-					})
-				}
-			}
-		}
+	for _, e := range entities {
+		m, _ := storeDB.GetMetrics(e.ID)
+		results = append(results, &safeEntity{entity: e, metrics: m, direct: true})
 	}
-
 	return results, nil
-}
-
-// resolveFilePathToEntities tries multiple strategies to match a file path to entities
-func resolveFilePathToEntities(target string, storeDB *store.Store) []*store.Entity {
-	normalizedTarget := normalizeFilePath(target)
-
-	// Strategy 1: Exact/prefix match (current behavior)
-	entities, err := storeDB.QueryEntities(store.EntityFilter{
-		FilePath: normalizedTarget,
-		Status:   "active",
-	})
-	if err == nil && len(entities) > 0 {
-		return entities
-	}
-
-	// Strategy 2: Suffix match (handles partial paths like cmd/safe.go -> internal/cmd/safe.go)
-	// Strip leading slash for absolute paths to get a usable suffix
-	suffix := normalizedTarget
-	if strings.HasPrefix(suffix, "/") {
-		// For absolute paths, try to find a reasonable suffix
-		// e.g., /home/user/project/internal/cmd/safe.go -> internal/cmd/safe.go
-		parts := strings.Split(suffix, "/")
-		// Try progressively shorter suffixes until we find a match
-		for i := 1; i < len(parts); i++ {
-			testSuffix := strings.Join(parts[i:], "/")
-			if testSuffix == "" {
-				continue
-			}
-			entities, err = storeDB.QueryEntities(store.EntityFilter{
-				FilePathSuffix: "/" + testSuffix,
-				Status:         "active",
-			})
-			if err == nil && len(entities) > 0 {
-				return entities
-			}
-		}
-	} else {
-		// For relative paths, try suffix match directly
-		entities, err = storeDB.QueryEntities(store.EntityFilter{
-			FilePathSuffix: "/" + normalizedTarget,
-			Status:         "active",
-		})
-		if err == nil && len(entities) > 0 {
-			return entities
-		}
-	}
-
-	// Strategy 3: Basename match (handles just filename like safe.go)
-	if !strings.Contains(normalizedTarget, "/") {
-		entities, err = storeDB.QueryEntities(store.EntityFilter{
-			FilePathSuffix: "/" + normalizedTarget,
-			Status:         "active",
-		})
-		if err == nil && len(entities) > 0 {
-			return entities
-		}
-	}
-
-	// Strategy 4: Try resolving via filesystem if it exists
-	if absPath, err := filepath.Abs(target); err == nil {
-		if _, statErr := os.Stat(absPath); statErr == nil {
-			// File exists - try to find it relative to working directory
-			if wd, wdErr := os.Getwd(); wdErr == nil {
-				if relPath, relErr := filepath.Rel(wd, absPath); relErr == nil {
-					relPath = filepath.ToSlash(relPath) // Normalize to forward slashes
-					entities, err = storeDB.QueryEntities(store.EntityFilter{
-						FilePath: relPath,
-						Status:   "active",
-					})
-					if err == nil && len(entities) > 0 {
-						return entities
-					}
-				}
-			}
-		}
-	}
-
-	return nil
 }
 
 // findAffectedEntitiesSafe performs BFS to find all transitively affected entities
@@ -1462,136 +1343,6 @@ var warningTagsSafe = map[string]string{
 	"breaking":      "BREAKING: Entity '%s' is tagged as breaking - changes may affect downstream consumers",
 }
 
-// detectDriftSafe checks for code drift in affected entities
-func detectDriftSafe(affected map[string]*safeEntity, storeDB *store.Store, baseDir string) int {
-	driftCount := 0
-
-	// Group by file for efficient parsing
-	byFile := make(map[string][]*safeEntity)
-	for _, e := range affected {
-		byFile[e.entity.FilePath] = append(byFile[e.entity.FilePath], e)
-	}
-
-	for filePath, entities := range byFile {
-		absPath := filePath
-		if !filepath.IsAbs(absPath) {
-			absPath = filepath.Join(baseDir, filePath)
-		}
-
-		// Read file
-		content, err := os.ReadFile(absPath)
-		if err != nil {
-			// File might be deleted
-			for _, e := range entities {
-				e.drifted = true
-				e.driftType = "file_missing"
-				driftCount++
-			}
-			continue
-		}
-
-		// Detect language from file extension
-		lang := detectLanguageForSafe(filePath)
-		if lang == "" {
-			continue // Unsupported language
-		}
-
-		// Parse file
-		p, err := parser.NewParser(lang)
-		if err != nil {
-			continue
-		}
-
-		parseResult, err := p.Parse(content)
-		p.Close()
-		if err != nil {
-			continue
-		}
-
-		// Extract entities
-		ext := extract.NewExtractor(parseResult)
-		currentEntities, err := ext.ExtractAll()
-		if err != nil {
-			continue
-		}
-
-		// Build lookup by name
-		lookup := make(map[string]*extract.Entity)
-		for i := range currentEntities {
-			ce := &currentEntities[i]
-			lookup[ce.Name] = ce
-		}
-
-		// Check each entity for drift
-		for _, e := range entities {
-			if e.entity.EntityType == "import" {
-				continue // Skip imports
-			}
-
-			current, found := lookup[e.entity.Name]
-			if !found {
-				e.drifted = true
-				e.driftType = "missing"
-				driftCount++
-				continue
-			}
-
-			// Compare hashes
-			if e.entity.SigHash != "" && current.SigHash != "" {
-				if e.entity.SigHash != current.SigHash {
-					e.drifted = true
-					e.driftType = "signature"
-					driftCount++
-					continue
-				}
-			}
-
-			if e.entity.BodyHash != "" && current.BodyHash != "" {
-				if e.entity.BodyHash != current.BodyHash {
-					e.drifted = true
-					e.driftType = "body"
-					driftCount++
-				}
-			}
-		}
-	}
-
-	return driftCount
-}
-
-// detectLanguageForSafe detects the parser language from a file path
-func detectLanguageForSafe(path string) parser.Language {
-	ext := filepath.Ext(path)
-	switch ext {
-	case ".go":
-		return parser.Go
-	case ".ts", ".tsx":
-		return parser.TypeScript
-	case ".js", ".jsx", ".mjs", ".cjs":
-		return parser.JavaScript
-	case ".java":
-		return parser.Java
-	case ".rs":
-		return parser.Rust
-	case ".py":
-		return parser.Python
-	case ".c", ".h":
-		return parser.C
-	case ".cpp", ".cc", ".cxx", ".hpp", ".hh", ".hxx":
-		return parser.Cpp
-	case ".cs":
-		return parser.CSharp
-	case ".php":
-		return parser.PHP
-	case ".kt", ".kts":
-		return parser.Kotlin
-	case ".rb", ".rake":
-		return parser.Ruby
-	default:
-		return "" // Unknown
-	}
-}
-
 // buildSafeOutput creates the final output structure
 func buildSafeOutput(target string, affected map[string]*safeEntity, cfg *config.Config, driftCount int) *SafeOutput {
 	// Identify keystones using top-N approach (top 5% of entities by PageRank within affected set)
@@ -1667,7 +1418,7 @@ func buildSafeOutput(target string, affected map[string]*safeEntity, cfg *config
 	// Build warnings
 	var warnings []string
 	if driftCount > 0 {
-		warnings = append(warnings, fmt.Sprintf("%d entities have drifted since last scan - run 'cx scan' to update", driftCount))
+		warnings = append(warnings, fmt.Sprintf("%d files have drifted since last scan - run 'cx scan' to update", driftCount))
 	}
 	if coverageGaps > 0 {
 		warnings = append(warnings, fmt.Sprintf("%d keystone entities have inadequate test coverage (<50%%)", coverageGaps))
@@ -1917,7 +1668,7 @@ func runSafeTrend(cmd *cobra.Command, target string) error {
 	// Find .cx directory
 	cxDir, err := config.FindConfigDir(".")
 	if err != nil {
-		return fmt.Errorf("cx not initialized: run 'cx init && cx scan' first")
+		return fmt.Errorf("cx not initialized: run 'cx scan' first")
 	}
 
 	// Open store

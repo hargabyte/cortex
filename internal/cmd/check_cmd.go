@@ -89,7 +89,7 @@ func runCheck(cmd *cobra.Command, args []string) error {
 		return runTest(testCmd, args)
 	}
 	if checkGuard {
-		return runGuard(guardCmd, args)
+		return runGuard(cmd, args)
 	}
 
 	// Auto-detect: args given → safe; no args → guard
@@ -98,5 +98,5 @@ func runCheck(cmd *cobra.Command, args []string) error {
 	}
 
 	// Default: pre-commit guard on staged files
-	return runGuard(guardCmd, []string{})
+	return runGuard(cmd, []string{})
 }

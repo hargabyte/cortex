@@ -3,10 +3,12 @@ package cmd
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -36,7 +38,7 @@ The scan process:
   2. Parses each file using tree-sitter grammars
   3. Extracts symbols (functions, classes, types, variables)
   4. Compares with existing entities (create/update/archive)
-  5. Updates the .cx/cortex.db file index
+  5. Updates the .cx/cortex/ file index
 
 Supported languages: Go, TypeScript, JavaScript, Java, Rust, Python, C, C++, C#, PHP, Kotlin, Ruby
 
@@ -139,9 +141,9 @@ func runScan(cmd *cobra.Command, args []string) error {
 	scanPath = absPath
 
 	// Load config
-	cfg, _ := config.Load(scanPath)
-	if cfg == nil {
-		cfg = config.DefaultConfig()
+	cfg, err := config.Load(scanPath)
+	if err != nil {
+		return fmt.Errorf("load configuration: %w", err)
 	}
 
 	// Merge exclude patterns (CLI flags take precedence)
@@ -184,52 +186,24 @@ func runScan(cmd *cobra.Command, args []string) error {
 		}
 	}
 
-	// Find existing .cx directory or create one
-	// First, look for an existing project by walking up from scanPath
-	var cxDir string
-	var projectRoot string
-	cwd, err := os.Getwd()
-	if err != nil {
-		return fmt.Errorf("failed to get working directory: %w", err)
-	}
-
-	existingCxDir, err := config.FindConfigDir(scanPath)
-	if err == nil {
-		foundProjectRoot := filepath.Dir(existingCxDir)
-		// Check if the found .cx is in cwd or a direct parent of scanPath
-		// If .cx is in a distant parent (like home directory), prefer creating a new local one
-		// This prevents accidentally using a stale/unrelated database
-		cwdHasCx := existingCxDir == filepath.Join(cwd, config.ConfigDirName)
-		scanPathHasCx := existingCxDir == filepath.Join(scanPath, config.ConfigDirName)
-
-		if cwdHasCx || scanPathHasCx || foundProjectRoot == cwd {
-			// Found .cx in cwd or scanPath - use it for incremental scan
-			cxDir = existingCxDir
-			projectRoot = foundProjectRoot
-		} else {
-			// Found .cx in a distant parent directory
-			// Create a new local .cx to avoid path mismatches
-			cxDir, err = config.EnsureConfigDir(cwd)
-			if err != nil {
-				return fmt.Errorf("failed to create .cx directory: %w", err)
-			}
-			projectRoot = cwd
-		}
-	} else {
-		// No existing .cx found - create new project
-		// Use current working directory as project root (not scanPath)
-		// This ensures `cx scan ./src` creates .cx in cwd, not in ./src
-		cxDir, err = config.EnsureConfigDir(cwd)
+	// Use the same boundary as startup, queries and guard, even from a subdirectory.
+	cxDir, err := config.FindConfigDir(scanPath)
+	if errors.Is(err, config.ErrConfigNotFound) {
+		root, err := config.ProjectRoot(scanPath)
 		if err != nil {
-			return fmt.Errorf("failed to create .cx directory: %w", err)
+			return err
 		}
-		projectRoot = cwd
+		cxDir, err = config.EnsureConfigDir(root)
+		if err != nil {
+			return err
+		}
+	} else if err != nil {
+		return err
 	}
-
-	// Compute scan path relative to project root for archival scoping
+	projectRoot := filepath.Dir(cxDir)
 	relScanPath, err := filepath.Rel(projectRoot, scanPath)
-	if err != nil {
-		relScanPath = "." // Fall back to full scan
+	if err != nil || !filepath.IsLocal(relScanPath) {
+		return fmt.Errorf("scan path %q is outside project %q", scanPath, projectRoot)
 	}
 	// Normalize paths to forward slashes for cross-platform consistency
 	relScanPath = filepath.ToSlash(relScanPath)
@@ -252,28 +226,38 @@ func runScan(cmd *cobra.Command, args []string) error {
 
 	stats := &scanStats{}
 
-	// Track existing entity IDs to detect deletions
-	// For incremental scans, only track entities within the scan path
-	existingEntityIDs := make(map[string]bool)
-	scannedEntityIDs := make(map[string]bool)
-
-	// Get existing entities from store
-	existingEntities, err := storeDB.QueryEntities(store.EntityFilter{Status: "active"})
-	if err == nil {
-		for _, e := range existingEntities {
-			// For incremental scans (subdirectory), only consider entities within scan path
-			// This prevents archiving entities outside the scanned directory
-			if isFullScan || strings.HasPrefix(e.FilePath, relScanPath+"/") || e.FilePath == relScanPath {
-				existingEntityIDs[e.ID] = true
-			}
+	inScope := func(path string) bool {
+		if scanLang != "" && !isSourceFile(path, languages[0]) {
+			return false
 		}
+		return isFullScan || strings.HasPrefix(path, relScanPath+"/") || path == relScanPath
+	}
+	// Read once instead of doing a lookup for every symbol. Include archived
+	// rows so identical code restored at the same location becomes active.
+	existing, err := storeDB.QueryEntities(store.EntityFilter{})
+	if err != nil {
+		return fmt.Errorf("load symbols: %w", err)
+	}
+	byID := make(map[string]*store.Entity, len(existing))
+	for _, e := range existing {
+		byID[e.ID] = e
+	}
+	indexed, err := storeDB.GetAllFileEntries()
+	if err != nil {
+		return err
 	}
 
-	// ============================================================
 	// PASS 1: Scan all files, extract entities, keep ASTs in memory
 	// Iterate through all detected languages to support multi-language projects
 	// ============================================================
 	var fileResults []fileScanResult
+	defer func() {
+		for _, fr := range fileResults {
+			if fr.parseResult != nil {
+				fr.parseResult.Close()
+			}
+		}
+	}()
 
 	// Track files already scanned to avoid processing the same file with multiple languages.
 	// This is important for .h files which can match both C and C++ in mixed projects.
@@ -285,18 +269,17 @@ func runScan(cmd *cobra.Command, args []string) error {
 		// Collect all file paths for this language
 		err = filepath.Walk(scanPath, func(path string, info os.FileInfo, err error) error {
 			if err != nil {
-				stats.errors++
-				return nil
+				return err
 			}
 
 			if info.IsDir() {
-				if shouldExcludeDir(path, scanPath, excludes) {
+				if path != scanPath && shouldExcludeDir(path, scanPath, excludes) {
 					return filepath.SkipDir
 				}
 				return nil
 			}
 
-			if !isSourceFile(path, lang) {
+			if !info.Mode().IsRegular() || !isSourceFile(path, lang) {
 				return nil
 			}
 
@@ -326,20 +309,18 @@ func runScan(cmd *cobra.Command, args []string) error {
 		// Create parser for this language
 		p, err := parser.NewParser(lang)
 		if err != nil {
-			// Log warning but continue with other languages
-			if verbose {
-				w.WriteComment(fmt.Sprintf("Warning: failed to create parser for %s: %v", lang, err))
-			}
-			continue
+			return fmt.Errorf("create %s parser: %w", lang, err)
 		}
 
 		// Process each file in pass 1
 		// Use projectRoot as base path so entity file paths match existing DB entries
 		for _, path := range filePaths {
 			result := scanFilePass1(path, projectRoot, p, storeDB, stats)
-			if result != nil {
-				fileResults = append(fileResults, *result)
+			if result == nil {
+				p.Close()
+				return fmt.Errorf("could not read, parse or extract %s; previous index retained", path)
 			}
+			fileResults = append(fileResults, *result)
 			// Mark file as scanned to avoid re-processing with another language
 			scannedFiles[path] = true
 		}
@@ -349,97 +330,108 @@ func runScan(cmd *cobra.Command, args []string) error {
 	}
 
 	// ============================================================
-	// Process entities and persist to store
-	// ============================================================
-	// Collect entities for bulk insert
-	var entitiesToCreate []*store.Entity
-	var entitiesToUpdate []*store.Entity
-
+	// Refresh skipped callers if the set of definitions changed (IDs include
+	// line numbers). Body-only edits can resolve against stored symbols.
+	changed := make(map[string]bool)
+	seenFiles := make(map[string]bool)
+	definitions := make(map[string]bool)
+	relink := false
 	for _, fr := range fileResults {
-		// Handle unchanged files: preserve their existing entities
+		seenFiles[fr.relPath] = true
 		if fr.unchanged {
-			// Query existing entities for this file and mark them as scanned
-			// This prevents them from being archived
-			fileEntities, err := storeDB.QueryEntities(store.EntityFilter{
-				Status:   "active",
-				FilePath: fr.relPath,
-			})
-			if err == nil {
-				for _, e := range fileEntities {
-					// Only include entities that exactly match this file (not prefix matches)
-					if e.FilePath == fr.relPath {
-						scannedEntityIDs[e.ID] = true
-					}
-				}
-			}
-			continue // Skip further processing for unchanged files
+			continue
 		}
+		changed[fr.relPath] = true
+		for _, entry := range fr.entities {
+			id := entry.Entity.GenerateEntityID()
+			definitions[id] = true
+			if old := byID[id]; old == nil || old.Status != "active" || old.Receiver != entry.Entity.Receiver {
+				relink = true
+			}
+		}
+	}
+	var update store.ScanUpdate
+	for _, f := range indexed {
+		if inScope(f.FilePath) && !seenFiles[f.FilePath] {
+			changed[f.FilePath] = true
+			update.Removed = append(update.Removed, f.FilePath)
+		}
+	}
+	for _, old := range existing {
+		if old.Status != "active" || !inScope(old.FilePath) {
+			continue
+		}
+		if !seenFiles[old.FilePath] {
+			changed[old.FilePath] = true
+		}
+		if changed[old.FilePath] && !definitions[old.ID] {
+			update.Archived = append(update.Archived, old.ID)
+			relink = true
+		}
+	}
+	if relink {
+		for i, fr := range fileResults {
+			if !fr.unchanged {
+				continue
+			}
+			p, err := parser.NewParser(fr.language)
+			if err != nil {
+				return err
+			}
+			fresh := scanFilePass1(fr.path, projectRoot, p, nil, stats)
+			p.Close()
+			if fresh == nil {
+				return fmt.Errorf("could not refresh callers in %s", fr.relPath)
+			}
+			fileResults[i] = *fresh
+			stats.skipped--
+			changed[fr.relPath] = true
+		}
+	}
 
-		for _, ewn := range fr.entities {
-			entity := ewn.Entity
-			entityID := entity.GenerateEntityID()
-			scannedEntityIDs[entityID] = true
+	update.Full = isFullScan && scanLang == "" && (!scanIncremental || relink || scanForce)
+	var allEntities []extract.CallGraphEntity
+	for _, old := range existing {
+		if old.Status != "active" {
+			continue
+		}
+		if changed[old.FilePath] {
+			if !update.Full {
+				update.ReplaceFrom = append(update.ReplaceFrom, old.ID)
+			}
+			continue
+		}
+		e := extract.Entity{Name: old.Name, Receiver: old.Receiver, File: old.FilePath, Kind: extract.EntityKind(old.EntityType)}
+		cge := e.ToCallGraphEntity()
+		cge.ID = old.ID
+		cge.Location = fmt.Sprintf("%s:%d", old.FilePath, old.LineStart)
+		allEntities = append(allEntities, cge)
+	}
+	for _, fr := range fileResults {
+		if fr.unchanged {
+			continue
+		}
+		update.Files = append(update.Files, &store.FileIndex{FilePath: fr.relPath, ScanHash: fr.fileHash})
+		for _, entry := range fr.entities {
+			entity := entry.Entity
+			cge := entity.ToCallGraphEntity()
+			cge.Node = entry.Node
+			allEntities = append(allEntities, cge)
 			stats.entitiesTotal++
-
-			status, storeEntity := processEntityWithStore(entity, entityID, storeDB, stats, existingEntityIDs)
+			status, row := scanEntity(entity, cge.ID, byID[cge.ID], stats)
 			writeEntityWithStatus(w, entity, status)
-
-			if storeEntity != nil {
-				if status == "new" {
-					entitiesToCreate = append(entitiesToCreate, storeEntity)
-				} else if strings.HasPrefix(status, "updated") {
-					entitiesToUpdate = append(entitiesToUpdate, storeEntity)
+			if row != nil {
+				if old := byID[cge.ID]; old != nil && embeddings.ContentHash(old) != embeddings.ContentHash(row) {
+					update.InvalidateEmbeddings = append(update.InvalidateEmbeddings, cge.ID)
 				}
-			}
-		}
-
-		// Update file index
-		if !scanDryRun {
-			if err := storeDB.SetFileScanned(fr.relPath, fr.fileHash); err != nil && verbose {
-				w.WriteComment(fmt.Sprintf("Warning: file index update failed for %s: %v", fr.relPath, err))
+				update.Entities = append(update.Entities, row)
 			}
 		}
 	}
-
-	// Bulk create new entities
-	if len(entitiesToCreate) > 0 && !scanDryRun {
-		if err := storeDB.CreateEntitiesBulk(entitiesToCreate); err != nil {
-			w.WriteComment(fmt.Sprintf("Error: bulk entity creation failed: %v", err))
-		}
-	}
-
-	// Update changed entities
-	if len(entitiesToUpdate) > 0 && !scanDryRun {
-		for _, e := range entitiesToUpdate {
-			if err := storeDB.UpdateEntity(e); err != nil {
-				w.WriteComment(fmt.Sprintf("Error: entity update failed for %s: %v", e.ID, err))
-			}
-		}
-	}
-
-	// ============================================================
-	// PASS 2: Extract dependencies using global entity map
-	// ============================================================
-	if verbose {
-		w.WriteBlankLine()
-		w.WriteComment("Extracting call graph dependencies...")
-	}
-
-	// Build global entity lookup maps ONCE for cross-file resolution
-	// These maps are shared by all extractors to avoid O(files × entities) overhead
+	// Keep name resolution stable across full and incremental scans.
+	sort.SliceStable(allEntities, func(i, j int) bool { return allEntities[i].Location < allEntities[j].Location })
 	entityByName := make(map[string]*extract.CallGraphEntity)
 	entityByID := make(map[string]*extract.CallGraphEntity)
-
-	// First pass: collect all entities into a slice to avoid loop variable aliasing
-	var allEntities []extract.CallGraphEntity
-	for _, fr := range fileResults {
-		for _, ewn := range fr.entities {
-			cge := ewn.Entity.ToCallGraphEntity()
-			cge.Node = ewn.Node // Set the AST node
-			allEntities = append(allEntities, cge)
-		}
-	}
-
 	// Second pass: build lookup maps with stable pointers
 	for i := range allEntities {
 		e := &allEntities[i]
@@ -510,22 +502,18 @@ func runScan(cmd *cobra.Command, args []string) error {
 			continue
 		}
 
-		err := extractErr
-		if err != nil {
-			if verbose {
-				w.WriteComment(fmt.Sprintf("Warning: call graph extraction failed for %s: %v", fr.relPath, err))
-			}
-			continue
+		if extractErr != nil {
+			return fmt.Errorf("extract dependencies for %s: %w", fr.relPath, extractErr)
 		}
 
 		stats.depsExtracted += len(deps)
 
 		// Collect resolved dependencies for bulk insertion
-		var depsToCreate []*store.Dependency
+
 		for _, dep := range deps {
 			if dep.ToID != "" {
 				stats.depsResolved++
-				depsToCreate = append(depsToCreate, &store.Dependency{
+				update.Dependencies = append(update.Dependencies, &store.Dependency{
 					FromID:  dep.FromID,
 					ToID:    dep.ToID,
 					DepType: string(dep.DepType),
@@ -533,38 +521,13 @@ func runScan(cmd *cobra.Command, args []string) error {
 			}
 		}
 
-		// Persist dependencies in bulk
-		if len(depsToCreate) > 0 && !scanDryRun {
-			if err := storeDB.CreateDependenciesBulk(depsToCreate); err == nil {
-				stats.depsPersisted += len(depsToCreate)
-				if verbose {
-					for _, dep := range depsToCreate {
-						w.WriteComment(fmt.Sprintf("  %s -> %s (%s)", dep.FromID, dep.ToID, dep.DepType))
-					}
-				}
-			}
-		}
 	}
-
-	// Clean up parse results
-	for _, fr := range fileResults {
-		if fr.parseResult != nil {
-			fr.parseResult.Close()
-		}
-	}
-
-	// Handle archived entities (existed before but not scanned now)
 	if !scanDryRun {
-		for entityID := range existingEntityIDs {
-			if !scannedEntityIDs[entityID] {
-				if err := storeDB.ArchiveEntity(entityID); err == nil {
-					stats.archived++
-					if verbose {
-						w.WriteComment(fmt.Sprintf("Archived: %s", entityID))
-					}
-				}
-			}
+		if err := storeDB.ApplyScan(update); err != nil {
+			return fmt.Errorf("persist scan: %w", err)
 		}
+		stats.archived = len(update.Archived)
+		stats.depsPersisted = len(update.Dependencies)
 	}
 
 	// Print summary (unless quiet mode)
@@ -594,6 +557,12 @@ func runScan(cmd *cobra.Command, args []string) error {
 
 	// Create Dolt commit after successful scan (skip for dry-run)
 	if !scanDryRun && stats.errors == 0 {
+		// Version the vectors with the source they describe. If inference
+		// fails, keep the graph usable and return a nonzero exit after commit.
+		var embedErr error
+		if scanEmbed {
+			embedErr = generateEmbeddings(storeDB, w)
+		}
 		// Calculate scan duration
 		scanDuration := time.Since(scanStartTime)
 
@@ -611,9 +580,7 @@ func runScan(cmd *cobra.Command, args []string) error {
 			DurationMs:        int(scanDuration.Milliseconds()),
 		}
 		if err := storeDB.SaveScanMetadata(meta); err != nil {
-			if verbose {
-				w.WriteComment(fmt.Sprintf("Warning: failed to save scan metadata: %v", err))
-			}
+			return fmt.Errorf("save scan metadata: %w", err)
 		}
 
 		// Format commit message: cx scan: {entities} entities, {deps} deps [{branch}@{commit}]
@@ -624,24 +591,21 @@ func runScan(cmd *cobra.Command, args []string) error {
 
 		// Create Dolt commit
 		if _, err := storeDB.DoltCommit(commitMsg); err != nil {
-			if verbose {
-				w.WriteComment(fmt.Sprintf("Warning: failed to create Dolt commit: %v", err))
-			}
-		} else {
-			if verbose {
-				w.WriteComment(fmt.Sprintf("Dolt commit: %s", commitMsg))
-			}
+			return fmt.Errorf("commit scan: %w", err)
+		}
+		if verbose {
+			w.WriteComment(fmt.Sprintf("Dolt commit: %s", commitMsg))
+		}
+		if embedErr != nil {
+			return fmt.Errorf("graph saved, embeddings incomplete: %w (retry with cx scan --incremental --embed)", embedErr)
+		}
 
-			// Create tag if --tag flag was provided
-			if scanTag != "" {
-				tagMsg := fmt.Sprintf("cx scan tag: %d entities [%s@%s]", stats.entitiesTotal, gitBranch, gitCommit)
-				if err := storeDB.DoltTag(scanTag, tagMsg); err != nil {
-					if verbose {
-						w.WriteComment(fmt.Sprintf("Warning: failed to create tag '%s': %v", scanTag, err))
-					}
-				} else if !quiet {
-					w.WriteComment(fmt.Sprintf("Tagged: %s", scanTag))
-				}
+		if scanTag != "" {
+			tagMsg := fmt.Sprintf("cx scan tag: %d entities [%s@%s]", stats.entitiesTotal, gitBranch, gitCommit)
+			if err := storeDB.DoltTag(scanTag, tagMsg); err != nil {
+				return fmt.Errorf("scan committed, could not create tag %q: %w", scanTag, err)
+			} else if !quiet {
+				w.WriteComment(fmt.Sprintf("Tagged: %s", scanTag))
 			}
 		}
 
@@ -658,16 +622,11 @@ func runScan(cmd *cobra.Command, args []string) error {
 		}
 	}
 
-	// Generate embeddings if --embed flag is set
-	if scanEmbed && !scanDryRun && stats.errors == 0 {
-		generateEmbeddings(storeDB, w)
-	}
-
 	return nil
 }
 
 // scanFilePass1 handles the first pass of scanning: parse file and extract entities with AST nodes.
-// Returns nil if file should be skipped (unchanged or error).
+// Returns a marker for unchanged files and nil for a failed scan.
 func scanFilePass1(path, basePath string, p *parser.Parser, storeDB *store.Store, stats *scanStats) *fileScanResult {
 	stats.filesScanned++
 
@@ -693,6 +652,7 @@ func scanFilePass1(path, basePath string, p *parser.Parser, storeDB *store.Store
 				relPath:   relPath,
 				fileHash:  fileHash,
 				unchanged: true,
+				language:  p.Language(),
 			}
 		}
 	}
@@ -704,49 +664,17 @@ func scanFilePass1(path, basePath string, p *parser.Parser, storeDB *store.Store
 		return nil
 	}
 
+	// Tree-sitter can return a partial tree without an error. Never let an
+	// incomplete edit remove indexed symbols, edges or the prior file hash.
+	if result.HasErrors() {
+		stats.errors++
+		result.Close()
+		return nil
+	}
 	result.FilePath = relPath
 
 	// Extract entities with AST nodes based on language
-	var entitiesWithNodes []extract.EntityWithNode
-	switch p.Language() {
-	case parser.Go:
-		extractor := extract.NewExtractorWithBase(result, basePath)
-		entitiesWithNodes, err = extractor.ExtractAllWithNodes()
-	case parser.Python:
-		extractor := extract.NewPythonExtractorWithBase(result, basePath)
-		entitiesWithNodes, err = extractor.ExtractAllWithNodes()
-	case parser.TypeScript, parser.JavaScript:
-		extractor := extract.NewTypeScriptExtractorWithBase(result, basePath)
-		entitiesWithNodes, err = extractor.ExtractAllWithNodes()
-	case parser.Rust:
-		extractor := extract.NewRustExtractorWithBase(result, basePath)
-		entitiesWithNodes, err = extractor.ExtractAllWithNodes()
-	case parser.Java:
-		extractor := extract.NewJavaExtractorWithBase(result, basePath)
-		entitiesWithNodes, err = extractor.ExtractAllWithNodes()
-	case parser.C:
-		extractor := extract.NewCExtractorWithBase(result, basePath)
-		entitiesWithNodes, err = extractor.ExtractAllWithNodes()
-	case parser.CSharp:
-		extractor := extract.NewCSharpExtractorWithBase(result, basePath)
-		entitiesWithNodes, err = extractor.ExtractAllWithNodes()
-	case parser.PHP:
-		extractor := extract.NewPHPExtractorWithBase(result, basePath)
-		entitiesWithNodes, err = extractor.ExtractAllWithNodes()
-	case parser.Cpp:
-		extractor := extract.NewCppExtractorWithBase(result, basePath)
-		entitiesWithNodes, err = extractor.ExtractAllWithNodes()
-	case parser.Kotlin:
-		extractor := extract.NewKotlinExtractorWithBase(result, basePath)
-		entitiesWithNodes, err = extractor.ExtractAllWithNodes()
-	case parser.Ruby:
-		extractor := extract.NewRubyExtractorWithBase(result, basePath)
-		entitiesWithNodes, err = extractor.ExtractAllWithNodes()
-	default:
-		// Fall back to Go extractor for unsupported languages
-		extractor := extract.NewExtractorWithBase(result, basePath)
-		entitiesWithNodes, err = extractor.ExtractAllWithNodes()
-	}
+	entitiesWithNodes, err := extract.WithNodes(result, basePath)
 	if err != nil {
 		stats.errors++
 		result.Close()
@@ -763,77 +691,34 @@ func scanFilePass1(path, basePath string, p *parser.Parser, storeDB *store.Store
 	}
 }
 
-// processEntityWithStore compares entity with existing and prepares create/update operations.
-// Returns the status string and a store.Entity object if an operation is needed.
-func processEntityWithStore(entity *extract.Entity, entityID string, storeDB *store.Store,
-	stats *scanStats, existingEntityIDs map[string]bool) (string, *store.Entity) {
-
-	// Detect language from file extension
-	lang := detectLanguageFromPath(entity.File)
-
-	// Check if entity exists in store
-	existing, err := storeDB.GetEntity(entityID)
-
-	if err != nil || existing == nil {
-		// Entity doesn't exist - prepare for creation
-		if !existingEntityIDs[entityID] {
-			stats.created++
-			endLine := int(entity.EndLine)
-			return "new", &store.Entity{
-				ID:         entityID,
-				Name:       entity.Name,
-				EntityType: string(entity.Kind),
-				FilePath:   entity.File,
-				LineStart:  int(entity.StartLine),
-				LineEnd:    &endLine,
-				Signature:  entity.FormatSignature(),
-				SigHash:    entity.SigHash,
-				BodyHash:   entity.BodyHash,
-				Receiver:   entity.Receiver,
-				Visibility: string(entity.Visibility),
-				Language:   lang,
-				Status:     "active",
-				BodyText:   entity.RawBody,
-				DocComment: entity.DocComment,
-				Skeleton:   entity.Skeleton,
-			}
-		}
-		stats.unchanged++
-		return "unchanged", nil
+func scanEntity(e *extract.Entity, id string, old *store.Entity, stats *scanStats) (string, *store.Entity) {
+	status := "new"
+	end := int(e.EndLine)
+	row := &store.Entity{
+		ID: id, Name: e.Name, EntityType: string(e.Kind), FilePath: e.File,
+		LineStart: int(e.StartLine), LineEnd: &end, Signature: e.FormatSignature(),
+		SigHash: e.SigHash, BodyHash: e.BodyHash, Receiver: e.Receiver, Visibility: string(e.Visibility),
+		Language: detectLanguageFromPath(e.File), Status: "active",
+		BodyText: e.RawBody, DocComment: e.DocComment, Skeleton: e.Skeleton,
 	}
-
-	// Entity exists - check for changes
-	if existing.SigHash != entity.SigHash || existing.BodyHash != entity.BodyHash {
-		// Changed - prepare for update
+	if old == nil {
+		stats.created++
+	} else {
+		row.CreatedAt = old.CreatedAt
+		switch {
+		case old.Status != "active":
+			status = "updated:restored"
+		case old.SigHash != row.SigHash || old.Receiver != row.Receiver:
+			status = "updated:sig"
+		case old.BodyHash != row.BodyHash || old.DocComment != row.DocComment || old.BodyText != row.BodyText || old.LineEnd == nil || *old.LineEnd != end:
+			status = "updated:body"
+		default:
+			stats.unchanged++
+			return "unchanged", nil
+		}
 		stats.updated++
-		endLine := int(entity.EndLine)
-		storeEntity := &store.Entity{
-			ID:         entityID,
-			Name:       entity.Name,
-			EntityType: string(entity.Kind),
-			FilePath:   entity.File,
-			LineStart:  int(entity.StartLine),
-			LineEnd:    &endLine,
-			Signature:  entity.FormatSignature(),
-			SigHash:    entity.SigHash,
-			BodyHash:   entity.BodyHash,
-			Receiver:   entity.Receiver,
-			Visibility: string(entity.Visibility),
-			Language:   lang,
-			Status:     "active",
-			BodyText:   entity.RawBody,
-			DocComment: entity.DocComment,
-			Skeleton:   entity.Skeleton,
-		}
-
-		if existing.SigHash != entity.SigHash {
-			return "updated:sig", storeEntity
-		}
-		return "updated:body", storeEntity
 	}
-
-	stats.unchanged++
-	return "unchanged", nil
+	return status, row
 }
 
 // detectLanguageFromPath detects the programming language from a file path.
@@ -920,81 +805,11 @@ func formatLocation(e *extract.Entity) string {
 	return fmt.Sprintf("%s:%d", e.File, e.StartLine)
 }
 
-// shouldExcludeDir checks if a directory should be excluded from scanning
-func shouldExcludeDir(path, basePath string, patterns []string) bool {
-	relPath := getRelativePath(path, basePath)
-
-	// Always exclude hidden directories
-	base := filepath.Base(path)
-	if strings.HasPrefix(base, ".") && base != "." {
-		return true
-	}
-
-	// Check against exclude patterns
-	for _, pattern := range patterns {
-		// Remove trailing /**
-		dirPattern := strings.TrimSuffix(pattern, "/**")
-		dirPattern = strings.TrimSuffix(dirPattern, "/*")
-
-		// Simple directory name match
-		if base == dirPattern || relPath == dirPattern {
-			return true
-		}
-
-		// Check if pattern matches relative path
-		matched, _ := filepath.Match(dirPattern, relPath)
-		if matched {
-			return true
-		}
-
-		matched, _ = filepath.Match(dirPattern, base)
-		if matched {
-			return true
-		}
-	}
-
-	return false
+func shouldExcludeDir(path, base string, patterns []string) bool {
+	return exclude.Dir(path, base, patterns)
 }
-
-// shouldExcludeFile checks if a file should be excluded from scanning
-func shouldExcludeFile(path, basePath string, patterns []string) bool {
-	relPath := getRelativePath(path, basePath)
-	base := filepath.Base(path)
-
-	// Always exclude hidden files
-	if strings.HasPrefix(base, ".") {
-		return true
-	}
-
-	// Check against exclude patterns
-	for _, pattern := range patterns {
-		// Handle ** patterns by checking both full path and filename
-		if strings.Contains(pattern, "**") {
-			// Convert ** pattern to simpler matching
-			simplePattern := strings.Replace(pattern, "**/", "", -1)
-			simplePattern = strings.Replace(simplePattern, "**", "", -1)
-
-			// Match against filename
-			matched, _ := filepath.Match(simplePattern, base)
-			if matched {
-				return true
-			}
-		}
-
-		// Direct pattern match against relative path
-		matched, _ := filepath.Match(pattern, relPath)
-		if matched {
-			return true
-		}
-
-		// Match against filename only
-		matched, _ = filepath.Match(pattern, base)
-		if matched {
-			return true
-		}
-	}
-
-	return false
+func shouldExcludeFile(path, base string, patterns []string) bool {
+	return exclude.File(path, base, patterns)
 }
 
 // isSourceFile checks if a file is a source file for the given language
@@ -1013,7 +828,7 @@ func isSourceFile(path string, lang parser.Language) bool {
 	case parser.Rust:
 		return ext == ".rs"
 	case parser.Python:
-		return ext == ".py"
+		return ext == ".py" || ext == ".pyi"
 	case parser.C:
 		return ext == ".c" || ext == ".h"
 	case parser.CSharp:
@@ -1242,21 +1057,18 @@ func getGitBranch(projectRoot string) string {
 // generateEmbeddings generates vector embeddings for entities that need them.
 // Runs after scan completion to enable semantic search.
 // Processes entities in batches for efficiency and logs progress.
-func generateEmbeddings(storeDB *store.Store, w *output.CGFWriter) {
+func generateEmbeddings(storeDB *store.Store, w *output.CGFWriter) error {
 	// Get entities needing embedding
 	ids, err := storeDB.NeedsEmbedding(embeddings.ModelVersion)
 	if err != nil {
-		if verbose {
-			w.WriteComment(fmt.Sprintf("Warning: failed to check embedding needs: %v", err))
-		}
-		return
+		return fmt.Errorf("check missing embeddings: %w", err)
 	}
 
 	if len(ids) == 0 {
 		if verbose {
 			w.WriteComment("All entities have embeddings")
 		}
-		return
+		return nil
 	}
 
 	// Create embedder (downloads model on first use)
@@ -1267,8 +1079,7 @@ func generateEmbeddings(storeDB *store.Store, w *output.CGFWriter) {
 
 	embedder, err := embeddings.NewLocalEmbedder()
 	if err != nil {
-		w.WriteComment(fmt.Sprintf("Warning: failed to create embedder: %v", err))
-		return
+		return fmt.Errorf("create embedder: %w", err)
 	}
 	defer embedder.Close()
 
@@ -1276,7 +1087,6 @@ func generateEmbeddings(storeDB *store.Store, w *output.CGFWriter) {
 	ctx := context.Background()
 	const batchSize = 32
 	generated := 0
-	errors := 0
 	startTime := time.Now()
 
 	for i := 0; i < len(ids); i += batchSize {
@@ -1291,57 +1101,45 @@ func generateEmbeddings(storeDB *store.Store, w *output.CGFWriter) {
 		var entities []*store.Entity
 		for _, id := range batchIDs {
 			e, err := storeDB.GetEntity(id)
-			if err != nil || e == nil {
-				errors++
-				continue
+			if err != nil {
+				return fmt.Errorf("load entity %s: %w", id, err)
 			}
 			entities = append(entities, e)
 			texts = append(texts, embeddings.PrepareEntityContent(e))
 		}
 
-		if len(texts) == 0 {
-			continue
-		}
-
 		// Generate embeddings
 		vecs, err := embedder.EmbedBatch(ctx, texts)
 		if err != nil {
-			errors += len(texts)
-			if verbose {
-				w.WriteComment(fmt.Sprintf("Warning: batch embedding failed: %v", err))
-			}
-			continue
+			return fmt.Errorf("embed batch: %w", err)
+		}
+		if len(vecs) != len(entities) {
+			return fmt.Errorf("received %d vectors for %d entities", len(vecs), len(entities))
 		}
 
 		// Save embeddings
 		for j, e := range entities {
-			if j >= len(vecs) {
-				break
-			}
 			contentHash := embeddings.ContentHash(e)
 			if err := storeDB.SaveEmbedding(e.ID, vecs[j], embeddings.ModelVersion, contentHash); err != nil {
-				errors++
-				if verbose {
-					w.WriteComment(fmt.Sprintf("Warning: failed to save embedding for %s: %v", e.ID, err))
-				}
-			} else {
-				generated++
+				return fmt.Errorf("save embedding for %s: %w", e.ID, err)
 			}
+			generated++
 		}
 
 		// Progress update (every 100 entities or at end)
-		if !quiet && ((generated+errors)%100 < batchSize || i+batchSize >= len(ids)) {
+		if !quiet && (generated%100 < batchSize || i+batchSize >= len(ids)) {
 			elapsed := time.Since(startTime)
-			rate := float64(generated+errors) / elapsed.Seconds()
-			w.WriteComment(fmt.Sprintf("Progress: %d/%d (%.1f/sec)", generated+errors, len(ids), rate))
+			rate := float64(generated) / elapsed.Seconds()
+			w.WriteComment(fmt.Sprintf("Progress: %d/%d (%.1f/sec)", generated, len(ids), rate))
 		}
 	}
 
 	// Final summary
 	if !quiet {
 		elapsed := time.Since(startTime)
-		w.WriteComment(fmt.Sprintf("Embeddings: %d generated, %d errors (%.1fs)", generated, errors, elapsed.Seconds()))
+		w.WriteComment(fmt.Sprintf("Embeddings: %d generated (%.1fs)", generated, elapsed.Seconds()))
 	}
+	return nil
 }
 
 // detectLanguages walks the directory and returns detected languages based on file extensions.
@@ -1362,7 +1160,7 @@ func detectLanguages(scanPath string, excludes []string) []parser.Language {
 
 		// Skip directories
 		if info.IsDir() {
-			if shouldExcludeDir(path, scanPath, excludes) {
+			if path != scanPath && shouldExcludeDir(path, scanPath, excludes) {
 				return filepath.SkipDir
 			}
 			return nil

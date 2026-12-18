@@ -1,6 +1,9 @@
 package cmd
 
 import (
+	"os"
+	"strings"
+
 	"github.com/spf13/cobra"
 )
 
@@ -26,7 +29,7 @@ func registerCxFlags() {
 	rootCmd.Flags().BoolVar(&contextDiff, "diff", false, "Context for uncommitted changes")
 	rootCmd.Flags().BoolVar(&contextStaged, "staged", false, "Context for staged changes only")
 	rootCmd.Flags().StringVar(&contextFor, "for", "", "Context for specific file/entity/directory")
-	rootCmd.Flags().BoolVar(&contextFull, "full", false, "Extended session recovery with keystones and map")
+	rootCmd.Flags().BoolVar(&contextFull, "full", false, "Extended session recovery with graph counts and keystones")
 
 	// Context pass-through flags (most commonly used with --smart and --diff)
 	rootCmd.Flags().IntVar(&contextMaxTokens, "budget", 4000, "Token budget for context assembly")
@@ -54,6 +57,9 @@ func hideOldCommands() {
 
 // runCx is the root command's RunE. It auto-detects what to do based on flags and args.
 func runCx(cmd *cobra.Command, args []string) error {
+	if forAgents {
+		return runSessionRecovery(cmd)
+	}
 	// Flag-based dispatch (highest priority)
 	if cxMap {
 		return runMap(mapCmd, args)
@@ -80,6 +86,13 @@ func runCx(cmd *cobra.Command, args []string) error {
 	// Arg-based auto-detect
 	target := args[0]
 
+	// A quoted task or multiple words open smart context. Preserve real
+	// filenames containing spaces and the existing single-symbol shorthand.
+	if len(args) > 1 || len(strings.Fields(target)) > 1 {
+		if _, err := os.Stat(target); len(args) > 1 || os.IsNotExist(err) {
+			return runSmartContext(cmd, strings.Join(args, " "))
+		}
+	}
 	// File path → safety check
 	if isFilePath(target) {
 		return runSafe(safeCmd, args)

@@ -183,7 +183,9 @@ func EnsureDaemon(opts EnsureDaemonOptions) (*EnsureDaemonResult, error) {
 // startDaemonProcess starts the daemon in the background.
 // It spawns a child process with --foreground-child flag which runs the daemon
 // in foreground mode within the detached child process.
-func startDaemonProcess(opts EnsureDaemonOptions) error {
+var startDaemonProcess = spawnDaemon
+
+func spawnDaemon(opts EnsureDaemonOptions) error {
 	// Find the cx executable
 	cxPath, err := os.Executable()
 	if err != nil {

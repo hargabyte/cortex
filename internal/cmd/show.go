@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/anthropics/cx/internal/config"
+	cxcontext "github.com/anthropics/cx/internal/context"
 	"github.com/anthropics/cx/internal/coverage"
 	"github.com/anthropics/cx/internal/graph"
 	"github.com/anthropics/cx/internal/output"
@@ -258,7 +259,7 @@ func runShow(cmd *cobra.Command, args []string) error {
 // If ref is non-empty, queries at that historical point using AS OF.
 func resolveShowQuery(query string, storeDB *store.Store, ref string) (*store.Entity, error) {
 	// Check if it's a file:line pattern (e.g., internal/auth/login.go:45)
-	if strings.Contains(query, ":") && !isDirectIDQuery(query) {
+	if strings.Contains(query, ":") && !cxcontext.IsDirectIDQuery(query) {
 		parts := strings.Split(query, ":")
 		if len(parts) == 2 {
 			filePath := parts[0]

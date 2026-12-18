@@ -11,8 +11,8 @@ func TestEnsureDaemon(t *testing.T) {
 	// Reset any cached client
 	resetDaemonClient()
 
-	// Stop any running daemon
-	daemon.StopDaemon("")
+	// Never stop or start the user’s daemon during a unit test.
+	t.Setenv("CX_DAEMON_CHILD", "1")
 
 	// First call should return nil (daemon not running, fallback mode)
 	client := ensureDaemon()

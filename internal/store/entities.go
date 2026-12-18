@@ -163,7 +163,7 @@ func (s *Store) QueryEntities(filter EntityFilter) ([]*Entity, error) {
 		args = append(args, "%"+filter.FilePathSuffix)
 	}
 	if filter.Name != "" {
-		query += " AND name LIKE ?"
+		query += " AND LOWER(name) LIKE LOWER(?)"
 		args = append(args, "%"+filter.Name+"%")
 	}
 	if filter.Language != "" {
@@ -171,7 +171,13 @@ func (s *Store) QueryEntities(filter EntityFilter) ([]*Entity, error) {
 		args = append(args, filter.Language)
 	}
 
-	query += " ORDER BY file_path, line_start"
+	if filter.Name != "" {
+		// Rank before LIMIT so an exact match cannot fall off the first page.
+		query += " ORDER BY CASE WHEN LOWER(name) = LOWER(?) THEN 0 ELSE 1 END, file_path, line_start, id"
+		args = append(args, filter.Name)
+	} else {
+		query += " ORDER BY file_path, line_start, id"
+	}
 
 	if filter.Limit > 0 {
 		query += fmt.Sprintf(" LIMIT %d", filter.Limit)
@@ -422,7 +428,7 @@ func (s *Store) CountEntities(filter EntityFilter) (int, error) {
 		args = append(args, "%"+filter.FilePathSuffix)
 	}
 	if filter.Name != "" {
-		query += " AND name LIKE ?"
+		query += " AND LOWER(name) LIKE LOWER(?)"
 		args = append(args, "%"+filter.Name+"%")
 	}
 	if filter.Language != "" {
@@ -653,7 +659,7 @@ func (s *Store) QueryEntitiesAt(filter EntityFilter, ref string) ([]*Entity, err
 		args = append(args, "%"+filter.FilePathSuffix)
 	}
 	if filter.Name != "" {
-		query += " AND name LIKE ?"
+		query += " AND LOWER(name) LIKE LOWER(?)"
 		args = append(args, "%"+filter.Name+"%")
 	}
 	if filter.Language != "" {
@@ -661,7 +667,13 @@ func (s *Store) QueryEntitiesAt(filter EntityFilter, ref string) ([]*Entity, err
 		args = append(args, filter.Language)
 	}
 
-	query += " ORDER BY file_path, line_start"
+	if filter.Name != "" {
+		// Rank before LIMIT so an exact match cannot fall off the first page.
+		query += " ORDER BY CASE WHEN LOWER(name) = LOWER(?) THEN 0 ELSE 1 END, file_path, line_start, id"
+		args = append(args, filter.Name)
+	} else {
+		query += " ORDER BY file_path, line_start, id"
+	}
 
 	if filter.Limit > 0 {
 		query += fmt.Sprintf(" LIMIT %d", filter.Limit)

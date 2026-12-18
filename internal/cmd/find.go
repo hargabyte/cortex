@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/anthropics/cx/internal/config"
+	cxcontext "github.com/anthropics/cx/internal/context"
 	"github.com/anthropics/cx/internal/embeddings"
 	"github.com/anthropics/cx/internal/graph"
 	"github.com/anthropics/cx/internal/metrics"
@@ -486,7 +487,7 @@ func runFindByName(cmd *cobra.Command, storeDB *store.Store, query string, forma
 	for _, e := range matches {
 		name := e.Name
 		if !findQualified {
-			name = extractSymbolName(e)
+			name = cxcontext.ExtractSymbolName(e)
 		}
 
 		// Use location + name as deduplication key
@@ -532,7 +533,7 @@ func runFindByTagsOnly(cmd *cobra.Command, storeDB *store.Store, format output.F
 	for _, e := range entities {
 		name := e.Name
 		if !findQualified {
-			name = extractSymbolName(e)
+			name = cxcontext.ExtractSymbolName(e)
 		}
 
 		// Use location + name as deduplication key
@@ -978,11 +979,11 @@ func filterByName(entities []*store.Entity, query string, exact bool) []*store.E
 	for _, e := range entities {
 		// Check name matching using shared functions from utils.go
 		if exact {
-			if matchesQueryExact(e, query) {
+			if cxcontext.MatchesQueryExact(e, query) {
 				matches = append(matches, e)
 			}
 		} else {
-			if matchesQueryExact(e, query) || matchesQueryPrefix(e, query) {
+			if cxcontext.MatchesQueryExact(e, query) || cxcontext.MatchesQueryPrefix(e, query) {
 				matches = append(matches, e)
 			}
 		}

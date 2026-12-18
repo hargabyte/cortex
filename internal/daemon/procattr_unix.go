@@ -3,6 +3,7 @@
 package daemon
 
 import (
+	"os"
 	"os/exec"
 	"syscall"
 )
@@ -13,4 +14,17 @@ func setSysProcAttr(cmd *exec.Cmd) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{
 		Setsid: true, // Create new session, detach from controlling terminal
 	}
+}
+
+// isProcessRunning checks if a process with the given PID is running.
+func isProcessRunning(pid int) bool {
+	proc, err := os.FindProcess(pid)
+	if err != nil {
+		return false
+	}
+
+	// On Unix, FindProcess always succeeds; send signal 0 to check if process exists
+	defer proc.Release()
+	err = proc.Signal(syscall.Signal(0))
+	return err == nil
 }

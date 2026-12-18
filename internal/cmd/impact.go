@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/anthropics/cx/internal/config"
+	"github.com/anthropics/cx/internal/context"
 	"github.com/anthropics/cx/internal/coverage"
 	"github.com/anthropics/cx/internal/graph"
 	"github.com/anthropics/cx/internal/output"
@@ -84,7 +85,7 @@ func runImpact(cmd *cobra.Command, args []string) error {
 	}
 
 	// Resolve target to root entities (reuse from context --for)
-	rootEntities, err := resolveForTarget(storeDB, target)
+	rootEntities, err := context.ResolveForTarget(storeDB, target)
 	if err != nil {
 		return err
 	}
@@ -166,7 +167,7 @@ func runImpact(cmd *cobra.Command, args []string) error {
 
 	// Also find tests that cover root entities (via coverage data, not just graph)
 	for _, e := range rootEntities {
-		testEntities := findRelatedTests(storeDB, e)
+		testEntities := context.FindRelatedTests(storeDB, e)
 		for _, te := range testEntities {
 			if seen[te.ID] {
 				continue
@@ -201,7 +202,7 @@ func runImpact(cmd *cobra.Command, args []string) error {
 		affectedFiles[a.entity.FilePath] = true
 		if a.isTest {
 			dir := filepath.Dir(a.entity.FilePath)
-			testPackages["./" + dir + "/..."] = true
+			testPackages["./"+dir+"/..."] = true
 			if strings.HasPrefix(a.entity.Name, "Test") {
 				testNames = append(testNames, a.entity.Name)
 			}

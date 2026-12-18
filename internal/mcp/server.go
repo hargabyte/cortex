@@ -16,9 +16,10 @@ import (
 
 	"github.com/anthropics/cx/internal/config"
 	cxcontext "github.com/anthropics/cx/internal/context"
-	"github.com/anthropics/cx/internal/extract"
+	"github.com/anthropics/cx/internal/diff"
 	"github.com/anthropics/cx/internal/graph"
-	"github.com/anthropics/cx/internal/parser"
+	"github.com/anthropics/cx/internal/guard"
+	"github.com/anthropics/cx/internal/output"
 	"github.com/anthropics/cx/internal/store"
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
@@ -40,6 +41,7 @@ type Server struct {
 	lastActivity time.Time
 	timeout      time.Duration
 	mu           sync.RWMutex
+	requestMu    sync.Mutex
 }
 
 // Config holds server configuration
@@ -59,40 +61,29 @@ func New(cfg Config) (*Server, error) {
 	// Find .cx directory
 	cxDir, err := config.FindConfigDir(".")
 	if err != nil {
-		return nil, fmt.Errorf("cx not initialized: run 'cx init && cx scan' first")
+		return nil, fmt.Errorf("cx not initialized: run 'cx scan' first")
+	}
+	exists, err := store.HasIndex(cxDir)
+	if err != nil {
+		return nil, err
+	}
+	if !exists {
+		return nil, fmt.Errorf("no index found: run 'cx scan' first")
 	}
 	projectRoot := filepath.Dir(cxDir)
 
-	// Open store
-	storeDB, err := store.Open(cxDir)
-	if err != nil {
-		return nil, fmt.Errorf("failed to open store: %w", err)
-	}
-
-	// Build graph
-	g, err := graph.BuildFromStore(storeDB)
-	if err != nil {
-		storeDB.Close()
-		return nil, fmt.Errorf("failed to build graph: %w", err)
-	}
-
-	// Create MCP server
-	mcpServer := server.NewMCPServer(
-		"cx",
-		"1.0.0",
-		server.WithToolCapabilities(false),
-	)
-
 	s := &Server{
-		mcpServer:    mcpServer,
-		store:        storeDB,
-		graph:        g,
 		cxDir:        cxDir,
 		projectRoot:  projectRoot,
 		tools:        make(map[string]bool),
 		lastActivity: time.Now(),
 		timeout:      cfg.Timeout,
 	}
+
+	s.mcpServer = server.NewMCPServer("cx", "1.0.0",
+		server.WithToolCapabilities(false),
+		server.WithToolHandlerMiddleware(s.withIndex),
+	)
 
 	// Determine which tools to register
 	toolsToRegister := cfg.Tools
@@ -103,13 +94,53 @@ func New(cfg Config) (*Server, error) {
 	// Register tools
 	for _, toolName := range toolsToRegister {
 		if err := s.registerTool(toolName); err != nil {
-			storeDB.Close()
 			return nil, fmt.Errorf("failed to register tool %s: %w", toolName, err)
 		}
 		s.tools[toolName] = true
 	}
 
 	return s, nil
+}
+
+// An idle stdio client must not own the Dolt lock. Serialize requests and
+// load a fresh graph so scans and branch changes are visible between calls.
+func (s *Server) withIndex(next server.ToolHandlerFunc) server.ToolHandlerFunc {
+	return func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		s.requestMu.Lock()
+		defer s.requestMu.Unlock()
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if err := s.openIndex(); err != nil {
+			return mcp.NewToolResultError(err.Error()), nil
+		}
+		defer s.closeIndex()
+		return next(ctx, req)
+	}
+}
+
+func (s *Server) openIndex() error {
+	if s.store != nil {
+		return nil
+	}
+	exists, err := store.HasIndex(s.cxDir)
+	if err != nil {
+		return err
+	}
+	if !exists {
+		return fmt.Errorf("no index found: run 'cx scan' first")
+	}
+	db, err := store.Open(s.cxDir)
+	if err != nil {
+		return fmt.Errorf("open index: %w", err)
+	}
+	g, err := graph.BuildFromStore(db)
+	if err != nil {
+		db.Close()
+		return fmt.Errorf("build graph: %w", err)
+	}
+	s.store, s.graph = db, g
+	return nil
 }
 
 // registerTool registers a single tool with the MCP server
@@ -184,8 +215,16 @@ func (s *Server) updateActivity() {
 
 // Close closes the server and its resources
 func (s *Server) Close() error {
+	s.requestMu.Lock()
+	defer s.requestMu.Unlock()
+	return s.closeIndex()
+}
+
+func (s *Server) closeIndex() error {
 	if s.store != nil {
-		return s.store.Close()
+		db := s.store
+		s.store, s.graph = nil, nil
+		return db.Close()
 	}
 	return nil
 }
@@ -199,6 +238,7 @@ func (s *Server) ListTools() []string {
 	for t := range s.tools {
 		tools = append(tools, t)
 	}
+	sort.Strings(tools)
 	return tools
 }
 
@@ -222,10 +262,10 @@ type ParameterSchema struct {
 var toolSchemaRegistry = map[string]ToolSchema{
 	"cx_diff": {
 		Name:        "cx_diff",
-		Description: "Show changes since last scan. Returns added, modified, and removed entities.",
+		Description: "Show changes since last scan. Returns added, modified, and removed source files.",
 		Parameters: []ParameterSchema{
 			{Name: "file", Type: "string", Description: "Filter to specific file or directory path"},
-			{Name: "detailed", Type: "boolean", Description: "Include hash values for modified entities"},
+			{Name: "detailed", Type: "boolean", Description: "Include before and after file hashes"},
 		},
 	},
 	"cx_impact": {
@@ -242,7 +282,7 @@ var toolSchemaRegistry = map[string]ToolSchema{
 		Description: "Assemble task-relevant context within a token budget. Use for smart context gathering.",
 		Parameters: []ParameterSchema{
 			{Name: "smart", Type: "string", Description: "Natural language task description for intent-aware context"},
-			{Name: "target", Type: "string", Description: "Entity ID, file path, or bead ID for direct context"},
+			{Name: "target", Type: "string", Description: "Entity ID, symbol, file path, directory or glob for direct context"},
 			{Name: "budget", Type: "number", Description: "Token budget (default: 4000)"},
 			{Name: "depth", Type: "number", Description: "Max hops from entry points (default: 2)"},
 		},
@@ -360,12 +400,22 @@ func (s *Server) GetToolSchemas() []ToolSchema {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
-	schemas := make([]ToolSchema, 0, len(s.tools))
+	names := make([]string, 0, len(s.tools))
 	for name := range s.tools {
+		names = append(names, name)
+	}
+	return Schemas(names)
+}
+
+// Schemas exposes deterministic discovery without opening Dolt or building a graph.
+func Schemas(names []string) []ToolSchema {
+	schemas := make([]ToolSchema, 0, len(names))
+	for _, name := range names {
 		if schema, ok := toolSchemaRegistry[name]; ok {
 			schemas = append(schemas, schema)
 		}
 	}
+	sort.Slice(schemas, func(i, j int) bool { return schemas[i].Name < schemas[j].Name })
 	return schemas
 }
 
@@ -378,6 +428,13 @@ func (s *Server) CallTool(name string, args map[string]interface{}) (string, err
 
 	if !registered {
 		return "", fmt.Errorf("unknown tool: %s (run 'cx call --list' to see available tools)", name)
+	}
+
+	// Direct calls, including cx call --pipe, share one snapshot for the batch.
+	s.requestMu.Lock()
+	defer s.requestMu.Unlock()
+	if err := s.openIndex(); err != nil {
+		return "", err
 	}
 
 	switch name {
@@ -533,11 +590,11 @@ func (s *Server) CallTool(name string, args map[string]interface{}) (string, err
 
 	case "cx_guard":
 		files, _ := args["files"].(string)
-		staged, _ := args["staged"].(bool)
+		staged, specified := args["staged"].(bool)
 		all, _ := args["all"].(bool)
 		failOnWarnings, _ := args["fail_on_warnings"].(bool)
 		// Default to staged if neither specified
-		if !all && files == "" {
+		if !specified && !all && files == "" {
 			staged = true
 		}
 		return s.executeGuard(files, staged, all, failOnWarnings)
@@ -550,12 +607,12 @@ func (s *Server) CallTool(name string, args map[string]interface{}) (string, err
 // registerDiffTool registers the cx_diff tool
 func (s *Server) registerDiffTool() error {
 	tool := mcp.NewTool("cx_diff",
-		mcp.WithDescription("Show changes since last scan. Returns added, modified, and removed entities."),
+		mcp.WithDescription("Show changes since last scan. Returns added, modified, and removed source files."),
 		mcp.WithString("file",
 			mcp.Description("Filter to specific file or directory path"),
 		),
 		mcp.WithBoolean("detailed",
-			mcp.Description("Include hash values for modified entities"),
+			mcp.Description("Include before and after file hashes"),
 		),
 	)
 
@@ -591,7 +648,7 @@ func (s *Server) registerContextTool() error {
 			mcp.Description("Natural language task description for intent-aware context"),
 		),
 		mcp.WithString("target",
-			mcp.Description("Entity ID, file path, or bead ID for direct context"),
+			mcp.Description("Entity ID, symbol, file path, directory or glob for direct context"),
 		),
 		mcp.WithNumber("budget",
 			mcp.Description("Token budget (default: 4000)"),
@@ -879,66 +936,22 @@ func (s *Server) handleMap(ctx context.Context, req mcp.CallToolRequest) (*mcp.C
 // Execution functions (implementations)
 
 func (s *Server) executeDiff(file string, detailed bool) (string, error) {
-	// Get file entries from store
-	fileEntries, err := s.store.GetAllFileEntries()
+	changes, count, err := diff.CompareScan(s.projectRoot, s.store, file, nil, detailed)
 	if err != nil {
-		return "", fmt.Errorf("failed to get file entries: %w", err)
+		return "", err
 	}
-
-	if len(fileEntries) == 0 {
-		return "", fmt.Errorf("no scan data found: run 'cx scan' first")
+	status := "no changes detected since last scan"
+	if len(changes) > 0 {
+		status = "changes detected since last scan"
 	}
-
-	// Build result structure
-	result := map[string]interface{}{
-		"summary": map[string]interface{}{
-			"files_scanned": len(fileEntries),
-		},
-		"status": "no changes detected since last scan",
-	}
-
-	// Note: Full diff implementation would compare filesystem vs stored hashes
-	// For now, return basic info
-	if file != "" {
-		result["filter"] = file
-	}
-
-	return toJSON(result)
+	return toJSON(map[string]any{"status": status, "summary": map[string]int{"files_scanned": count, "files_changed": len(changes)}, "changes": changes})
 }
 
 func (s *Server) executeImpact(target string, depth int, threshold float64) (string, error) {
-	// Find direct entities
-	var directEntities []*store.Entity
-
-	// Check if target is a file path
-	if isFilePath(target) {
-		entities, err := s.store.QueryEntities(store.EntityFilter{
-			FilePath: target,
-			Status:   "active",
-		})
-		if err != nil {
-			return "", fmt.Errorf("failed to query entities: %w", err)
-		}
-		directEntities = entities
-	} else {
-		// Try entity lookup
-		entity, err := s.store.GetEntity(target)
-		if err == nil && entity != nil {
-			directEntities = append(directEntities, entity)
-		} else {
-			// Try name search
-			entities, err := s.store.QueryEntities(store.EntityFilter{
-				Name:   target,
-				Status: "active",
-				Limit:  10,
-			})
-			if err != nil {
-				return "", fmt.Errorf("failed to query entities: %w", err)
-			}
-			directEntities = entities
-		}
+	directEntities, err := cxcontext.ResolveForTarget(s.store, target)
+	if err != nil {
+		return "", err
 	}
-
 	if len(directEntities) == 0 {
 		return "", fmt.Errorf("no entities found matching: %s", target)
 	}
@@ -1023,7 +1036,20 @@ func (s *Server) executeImpact(target string, depth int, threshold float64) (str
 	return toJSON(result)
 }
 
+func (s *Server) available(actions []output.Action) []output.Action {
+	var out []output.Action
+	for _, a := range actions {
+		if s.tools[a.Tool] {
+			out = append(out, a)
+		}
+	}
+	return out
+}
+
 func (s *Server) executeContext(smart, target string, budget, depth int) (string, error) {
+	if budget <= 0 {
+		return "", fmt.Errorf("budget must be positive")
+	}
 	if smart != "" {
 		// Use smart context assembly
 		assembler := cxcontext.NewSmartContext(s.store, s.graph, cxcontext.SmartContextOptions{
@@ -1032,51 +1058,30 @@ func (s *Server) executeContext(smart, target string, budget, depth int) (string
 			Depth:           depth,
 		})
 
+		defer assembler.Close()
 		result, err := assembler.Assemble()
 		if err != nil {
 			return "", fmt.Errorf("smart context assembly failed: %w", err)
 		}
 
+		result.Next = s.available(result.Next)
 		return toJSON(result)
 	}
 
 	if target != "" {
-		// Direct entity/file context
-		entity, err := s.store.GetEntity(target)
+		result, err := cxcontext.ForTarget(s.store, s.graph, target, budget, output.DensityMedium, false)
 		if err != nil {
-			return "", fmt.Errorf("entity not found: %s", target)
+			return "", err
 		}
-
-		result := map[string]interface{}{
-			"target": target,
-			"entity": map[string]interface{}{
-				"name":     entity.Name,
-				"type":     entity.EntityType,
-				"location": formatLocation(entity),
-			},
-		}
-
+		result.Next = s.available(result.Next)
 		return toJSON(result)
 	}
 
-	return "", fmt.Errorf("either --smart or --target is required")
+	return toJSON(map[string]any{"root": s.projectRoot, "start": "Pass smart with your task or target with a path or symbol.", "next": s.available([]output.Action{{Tool: "cx_diff", Args: map[string]any{}}, {Tool: "cx_map", Args: map[string]any{}}})})
 }
 
-// resolveEntity looks up an entity by ID or name, using GetEntity first then falling back to QueryEntities.
 func (s *Server) resolveEntity(name string) (*store.Entity, error) {
-	entity, err := s.store.GetEntity(name)
-	if err != nil {
-		entities, err := s.store.QueryEntities(store.EntityFilter{
-			Name:   name,
-			Status: "active",
-			Limit:  1,
-		})
-		if err != nil || len(entities) == 0 {
-			return nil, fmt.Errorf("entity not found: %s", name)
-		}
-		entity = entities[0]
-	}
-	return entity, nil
+	return cxcontext.ResolveEntityByName(name, s.store, "")
 }
 
 func (s *Server) executeShow(name, density string, coverage bool) (string, error) {
@@ -1086,6 +1091,7 @@ func (s *Server) executeShow(name, density string, coverage bool) (string, error
 	}
 
 	result := map[string]interface{}{
+		"id":       entity.ID,
 		"name":     entity.Name,
 		"type":     entity.EntityType,
 		"location": formatLocation(entity),
@@ -1151,13 +1157,19 @@ func (s *Server) executeFind(pattern, typeFilter string, limit int) (string, err
 	results := make([]map[string]interface{}, 0, len(entities))
 	for _, e := range entities {
 		results = append(results, map[string]interface{}{
+			"id":       e.ID,
 			"name":     e.Name,
 			"type":     e.EntityType,
 			"location": formatLocation(e),
 		})
 	}
 
+	var next []output.Action
+	for _, e := range entities[:min(len(entities), 3)] {
+		next = append(next, output.Action{Tool: "cx_show", Args: map[string]any{"name": e.ID}})
+	}
 	return toJSON(map[string]interface{}{
+		"next":    s.available(next),
 		"pattern": pattern,
 		"count":   len(results),
 		"results": results,
@@ -1234,67 +1246,15 @@ func (s *Server) executeSafe(target string, quick bool, depth int) (string, erro
 
 // findDirectEntities finds entities matching the target (file path or entity name)
 func (s *Server) findDirectEntities(target string) ([]*safeEntity, error) {
-	var results []*safeEntity
-
-	if isFilePath(target) {
-		// File path: find all entities in the file
-		entities, err := s.store.QueryEntities(store.EntityFilter{
-			FilePath: target,
-			Status:   "active",
-		})
-		if err != nil {
-			return nil, fmt.Errorf("failed to query entities: %w", err)
-		}
-
-		// Try suffix match if exact match fails
-		if len(entities) == 0 {
-			entities, _ = s.store.QueryEntities(store.EntityFilter{
-				FilePathSuffix: "/" + target,
-				Status:         "active",
-			})
-		}
-
-		for _, e := range entities {
-			m, _ := s.store.GetMetrics(e.ID)
-			results = append(results, &safeEntity{
-				entity:  e,
-				metrics: m,
-				direct:  true,
-				depth:   0,
-			})
-		}
-	} else {
-		// Entity name: try direct ID lookup first, then name search
-		entity, err := s.store.GetEntity(target)
-		if err == nil && entity != nil {
-			m, _ := s.store.GetMetrics(entity.ID)
-			results = append(results, &safeEntity{
-				entity:  entity,
-				metrics: m,
-				direct:  true,
-				depth:   0,
-			})
-		} else {
-			// Try name search
-			entities, err := s.store.QueryEntities(store.EntityFilter{
-				Name:   target,
-				Status: "active",
-				Limit:  10,
-			})
-			if err == nil {
-				for _, e := range entities {
-					m, _ := s.store.GetMetrics(e.ID)
-					results = append(results, &safeEntity{
-						entity:  e,
-						metrics: m,
-						direct:  true,
-						depth:   0,
-					})
-				}
-			}
-		}
+	entities, err := cxcontext.ResolveForTarget(s.store, target)
+	if err != nil {
+		return nil, err
 	}
-
+	var results []*safeEntity
+	for _, e := range entities {
+		m, _ := s.store.GetMetrics(e.ID)
+		results = append(results, &safeEntity{entity: e, metrics: m, direct: true})
+	}
 	return results, nil
 }
 
@@ -1476,6 +1436,16 @@ func (s *Server) buildFullSafeOutput(target string, affected map[string]*safeEnt
 	riskLevel := s.computeRiskLevel(len(affected), keystoneCount, coverageGaps)
 
 	// Build recommendations
+	drift, _, err := diff.CompareScan(s.projectRoot, s.store, "", files, false)
+	if err != nil {
+		return "", err
+	}
+	if len(drift) > 0 {
+		if riskLevel == "low" {
+			riskLevel = "medium"
+		}
+		warnings = append(warnings, "The graph may be stale. Inspect changes with cx call diff before relying on impact counts.")
+	}
 	recommendations := s.buildRecommendations(riskLevel, coverageGaps, keystoneCount)
 
 	result := map[string]interface{}{
@@ -1486,7 +1456,8 @@ func (s *Server) buildFullSafeOutput(target string, affected map[string]*safeEnt
 			"files_affected": len(files),
 			"keystone_count": keystoneCount,
 			"coverage_gaps":  coverageGaps,
-			"drift_detected": false, // Would require file parsing to detect
+			"drift_detected": len(drift) > 0,
+			"changed_files":  drift,
 		},
 		"warnings":           warnings,
 		"recommendations":    recommendations,
@@ -2548,10 +2519,10 @@ func (s *Server) handleGuard(ctx context.Context, request mcp.CallToolRequest) (
 	s.updateActivity()
 	args := request.GetArguments()
 	files, _ := args["files"].(string)
-	staged, _ := args["staged"].(bool)
+	staged, specified := args["staged"].(bool)
 	all, _ := args["all"].(bool)
 	failOnWarnings, _ := args["fail_on_warnings"].(bool)
-	if !all && files == "" {
+	if !specified && !all && files == "" {
 		staged = true
 	}
 
@@ -2563,146 +2534,35 @@ func (s *Server) handleGuard(ctx context.Context, request mcp.CallToolRequest) (
 }
 
 func (s *Server) executeGuard(files string, staged, all, failOnWarnings bool) (string, error) {
-	// Get file list
-	var fileList []string
+	var paths []string
 	if files != "" {
-		for _, f := range strings.Split(files, ",") {
-			f = strings.TrimSpace(f)
-			if f != "" {
-				fileList = append(fileList, f)
+		for _, path := range strings.Split(files, ",") {
+			if strings.TrimSpace(path) == "" {
+				return "", fmt.Errorf("empty file path")
 			}
-		}
-	} else {
-		args := []string{"diff", "--name-only"}
-		if staged && !all {
-			args = append(args, "--cached")
-		}
-		cmd := exec.Command("git", args...)
-		cmd.Dir = s.projectRoot
-		out, err := cmd.Output()
-		if err != nil {
-			return "", fmt.Errorf("git diff: %w", err)
-		}
-		for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
-			line = strings.TrimSpace(line)
-			if line != "" {
-				fileList = append(fileList, line)
-			}
+			paths = append(paths, strings.TrimSpace(path))
 		}
 	}
-
-	// Filter to source files
-	var sourceFiles []string
-	for _, f := range fileList {
-		ext := filepath.Ext(f)
-		switch ext {
-		case ".go", ".ts", ".tsx", ".js", ".jsx", ".py", ".rs", ".java":
-			sourceFiles = append(sourceFiles, f)
-		}
+	cfg, err := config.Load(s.projectRoot)
+	if err != nil {
+		return "", err
 	}
-
-	if len(sourceFiles) == 0 {
-		return toJSON(map[string]interface{}{
-			"status":   "pass",
-			"message":  "no source files to check",
-			"files":    fileList,
-			"errors":   []string{},
-			"warnings": []string{},
-		})
+	result, err := guard.Check(s.projectRoot, s.store, s.graph, guard.Options{Files: paths, Staged: staged, All: all, MinCoverage: cfg.Guard.MinCoverageForKeystones, FailOnWarnings: failOnWarnings || cfg.Guard.FailOnWarnings})
+	if err != nil {
+		return "", err
 	}
-
-	guardErrors := make([]string, 0)
-	guardWarnings := make([]string, 0)
-
-	for _, f := range sourceFiles {
-		absPath := filepath.Join(s.projectRoot, f)
-
-		// Check 1: Signature drift — compare parsed entities with stored
-		lang := langFromExt(filepath.Ext(f))
-		if lang != "" {
-			p, pErr := parser.NewParser(parser.Language(lang))
-			if pErr == nil {
-				result, pErr := p.ParseFile(absPath)
-				if pErr == nil {
-					ext := extract.NewExtractorWithBase(result, s.projectRoot)
-					newEntities, eErr := ext.ExtractAll()
-					if eErr == nil {
-						storedEntities, sErr := s.store.QueryEntities(store.EntityFilter{
-							FilePath: f,
-							Status:   "active",
-						})
-						if sErr == nil {
-							storedMap := make(map[string]*store.Entity)
-							for _, se := range storedEntities {
-								storedMap[se.Name] = se
-							}
-							for _, ne := range newEntities {
-								if se, ok := storedMap[ne.Name]; ok {
-									if se.SigHash != "" && ne.SigHash != "" && se.SigHash != ne.SigHash {
-										callerCount := s.graph.InDegree(se.ID)
-										if callerCount > 0 {
-											guardErrors = append(guardErrors, fmt.Sprintf("signature changed: %s (%s) — %d callers may be affected", ne.Name, f, callerCount))
-										} else {
-											guardWarnings = append(guardWarnings, fmt.Sprintf("signature changed: %s (%s) — no callers", ne.Name, f))
-										}
-									}
-								} else if ne.Visibility == "priv" {
-									guardWarnings = append(guardWarnings, fmt.Sprintf("new private entity: %s (%s) — verify it has callers", ne.Name, f))
-								}
-							}
-						}
-					}
-				}
-			}
-		}
-
-		// Check 2: Graph drift — does the file have stored entities?
-		stored, sErr := s.store.QueryEntities(store.EntityFilter{
-			FilePath: f,
-			Status:   "active",
-		})
-		if sErr == nil && len(stored) == 0 {
-			guardWarnings = append(guardWarnings, fmt.Sprintf("file not in graph: %s — run 'cx scan' to update", f))
-		}
+	errors, warnings := []string{}, []string{}
+	for _, item := range result.Errors {
+		errors = append(errors, item.Message+" ("+item.File+")")
 	}
-
-	status := "pass"
-	if len(guardErrors) > 0 {
-		status = "fail"
-	} else if len(guardWarnings) > 0 && failOnWarnings {
-		status = "fail"
-	} else if len(guardWarnings) > 0 {
+	for _, item := range result.Warnings {
+		warnings = append(warnings, item.Message+" ("+item.File+")")
+	}
+	status := result.Summary.PassStatus
+	if status == "warnings" {
 		status = "warn"
 	}
-
-	return toJSON(map[string]interface{}{
-		"status":        status,
-		"files_checked": len(sourceFiles),
-		"errors":        guardErrors,
-		"error_count":   len(guardErrors),
-		"warnings":      guardWarnings,
-		"warning_count": len(guardWarnings),
-	})
-}
-
-// langFromExt maps file extension to language name.
-func langFromExt(ext string) string {
-	switch ext {
-	case ".go":
-		return "go"
-	case ".ts", ".tsx":
-		return "typescript"
-	case ".js", ".jsx":
-		return "javascript"
-	case ".py":
-		return "python"
-	case ".rs":
-		return "rust"
-	case ".java":
-		return "java"
-	default:
-		return ""
-	}
+	return toJSON(map[string]any{"status": status, "files_checked": len(result.FilesChecked), "files": result.FilesChecked, "errors": errors, "warnings": warnings, "error_count": len(errors), "warning_count": len(warnings)})
 }
 
 // mapTypeFilter converts short type filter to entity type
@@ -2849,21 +2709,4 @@ func computeImportance(pagerank float64) string {
 	default:
 		return "low"
 	}
-}
-
-func isFilePath(s string) bool {
-	if len(s) == 0 {
-		return false
-	}
-	// Check for path separators or common file extensions
-	if s[0] == '/' || s[0] == '.' {
-		return true
-	}
-	exts := []string{".go", ".py", ".js", ".ts", ".rs", ".java"}
-	for _, ext := range exts {
-		if len(s) > len(ext) && s[len(s)-len(ext):] == ext {
-			return true
-		}
-	}
-	return false
 }

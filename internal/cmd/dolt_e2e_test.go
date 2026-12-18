@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"testing"
@@ -180,13 +181,20 @@ func TestDoltE2E_BranchOperations(t *testing.T) {
 
 	// Test checkout branch
 	t.Run("checkout branch", func(t *testing.T) {
-		_, err := db.Exec("CALL dolt_checkout('feature-test')")
+		// Raw checkout is session-scoped. Pin the session for both statements.
+		ctx := context.Background()
+		conn, err := db.Conn(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		_, err = conn.ExecContext(ctx, "CALL dolt_checkout('feature-test')")
 		if err != nil {
 			t.Fatalf("checkout branch: %v", err)
 		}
 
 		var current string
-		err = db.QueryRow("SELECT active_branch()").Scan(&current)
+		err = conn.QueryRowContext(ctx, "SELECT active_branch()").Scan(&current)
 		if err != nil {
 			t.Fatalf("get current branch: %v", err)
 		}

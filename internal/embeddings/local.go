@@ -41,17 +41,10 @@ func NewHugotEmbedder() (*HugotEmbedder, error) {
 		return nil, fmt.Errorf("create hugot session: %w", err)
 	}
 
-	// Determine model cache directory
-	modelDir := getModelCacheDir()
-
-	// Download model if not cached
-	// Specify the standard ONNX file (model has multiple variants)
-	downloadOpts := hugot.NewDownloadOptions()
-	downloadOpts.OnnxFilePath = "onnx/model.onnx"
-	modelPath, err := hugot.DownloadModel(DefaultModel, modelDir, downloadOpts)
+	modelPath, err := ensureModel(getModelCacheDir())
 	if err != nil {
 		session.Destroy()
-		return nil, fmt.Errorf("download model %s: %w", DefaultModel, err)
+		return nil, fmt.Errorf("prepare %s: %w", DefaultModel, err)
 	}
 
 	// Create feature extraction pipeline

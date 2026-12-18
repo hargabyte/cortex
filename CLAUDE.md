@@ -1,11 +1,16 @@
 # CX — Codebase Context Tool
 
-## Setup
-```bash
-cx scan                           # One-time: build code graph
-```
+<!-- cortex:start -->
+## Cortex
 
-## Five Commands
+Start code exploration with `cx --smart "<task>" --budget 1200`. Follow the returned next actions.
+For a known file use `cx --for <path>`. Check impact with `cx check <path>` before editing.
+Run `cx` after context loss. If the index is missing, run `cx scan`. Verify changes with tests.
+<!-- cortex:end -->
+
+Build from this checkout with `go build -tags=gms_pure_go -o cx ./cmd/cx`. Use the same tag for tests and vet.
+
+## Common commands
 
 ```bash
 cx [target]          # Understand code (auto-detects entity/file)
@@ -20,7 +25,7 @@ cx call <tool> '{}'  # Machine gateway (MCP tools, pipe mode)
 ```bash
 # Start of session
 cx                               # Session recovery context
-cx --smart "your task" --budget 8000  # Task-focused context
+cx "your task" --budget 1200  # Task-focused context
 
 # Understand code
 cx LoginUser                     # Show entity details
@@ -52,7 +57,9 @@ cx admin doctor                  # Health check
 
 ## cx call (Machine Gateway)
 ```bash
-cx call --list                   # See all 14 tools with parameter schemas
+cx --for-agents                  # JSON session guide, no database connection
+cx call --list context           # Just the context tool schema
+cx call --list                   # All tool schemas
 cx call <tool> '{"param":"val"}' # Call any tool
 echo '{"tool":"cx_find","args":{"pattern":"Store"}}' | cx call --pipe
 ```

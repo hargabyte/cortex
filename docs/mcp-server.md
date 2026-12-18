@@ -1,5 +1,9 @@
 # MCP Server
 
+For a new task start with `cx_context` and `{"smart":"fix login failures","budget":1200}`. For a known file use `{"target":"src/auth/login.go"}`. Choose an item in `next` and pass its `tool` and `args` directly to the client. A restricted server only suggests tools it exposes. Use `cx call --list context` for the schema without opening the project index.
+
+`cx_diff` compares source files against the last scan. `cx_guard` checks staged Git contents by default. With `{"all":true}` it checks staged and unstaged changes separately. Run checks before refreshing the scan baseline.
+
 Run Cortex as an MCP (Model Context Protocol) server to expose all tools to AI IDEs without spawning separate CLI processes.
 
 ## Starting the Server
