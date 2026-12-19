@@ -3,9 +3,7 @@ package cmd
 import (
 	"fmt"
 	"os"
-	"os/signal"
 	"strings"
-	"syscall"
 
 	"github.com/anthropics/cx/internal/mcp"
 	"github.com/spf13/cobra"
@@ -28,6 +26,7 @@ Start with cx_context. The default tools also include cx_find, cx_show,
 cx_safe and cx_trace. Use --tools=all for the full collection.
 
 Examples:
+  cx serve --read-only            # Query the existing index without refresh
   cx serve                        # Start MCP server with default tools
   cx serve --tools=context,safe   # Limit to specific tools
   cx serve --list-tools           # Show available tools and exit
@@ -36,20 +35,22 @@ IDE Setup:
   Cursor:     Settings > MCP > Add server: cx serve
   Windsurf:   ~/.windsurf/mcp.json: {"servers":{"cortex":{"command":"cx","args":["serve"]}}}
   Antigravity: MCP config: {"mcpServers":{"cortex":{"command":"cx","args":["serve"]}}}`,
-	RunE: runServe,
+	Args: cobra.NoArgs, RunE: runServe,
 }
 
 var (
 	serveTools     string
 	serveListTools bool
+	serveReadOnly  bool
 )
 
 func init() {
 	rootCmd.AddCommand(serveCmd)
 	adminServe := &cobra.Command{Use: "serve", Short: serveCmd.Short, Long: serveCmd.Long, Args: cobra.NoArgs, RunE: runServe}
 	adminCmd.AddCommand(adminServe)
-	for _, serveCmd := range []*cobra.Command{serveCmd, adminServe} {
+	for _, serveCmd := range []*cobra.Command{serveCmd, adminServe, daemonMCPCmd} {
 
+		serveCmd.Flags().BoolVar(&serveReadOnly, "read-only", false, "Restrict to project queries, without refresh or subprocess tools")
 		serveCmd.Flags().StringVar(&serveTools, "tools", "", "Comma-separated list of tools to expose, or all for the complete set")
 		serveCmd.Flags().BoolVar(&serveListTools, "list-tools", false, "Show available tools and exit")
 	}
@@ -97,10 +98,16 @@ func runServe(cmd *cobra.Command, args []string) error {
 		tools = mcp.DefaultTools
 	}
 
+	// Never permit an MCP process to start another server or daemon.
+	if os.Getenv("CX_MCP_CHILD") == "1" {
+		return fmt.Errorf("nested MCP server refused")
+	}
+	if err := os.Setenv("CX_MCP_CHILD", "1"); err != nil {
+		return err
+	}
 	// Create MCP server
 	cfg := mcp.Config{
-		Tools:   tools,
-		Timeout: 0, // No timeout for cx serve
+		Tools: tools, ReadOnly: serveReadOnly,
 	}
 
 	server, err := mcp.New(cfg)
@@ -109,20 +116,7 @@ func runServe(cmd *cobra.Command, args []string) error {
 	}
 	defer server.Close()
 
-	// Handle signals for graceful shutdown
-	sigChan := make(chan os.Signal, 1)
-	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
-	go func() {
-		<-sigChan
-		fmt.Fprintf(os.Stderr, "\ncx serve: shutting down\n")
-		server.Close()
-		os.Exit(0)
-	}()
-
-	// Log startup info to stderr (stdout is for MCP protocol)
-	fmt.Fprintf(os.Stderr, "cx serve: starting MCP server\n")
-	fmt.Fprintf(os.Stderr, "cx serve: tools: %v\n", server.ListTools())
-
-	// Start serving on stdio
+	// The stdio transport owns SIGINT, SIGTERM and EOF. A second signal
+	// handler could race Close or exit while a request is still unwinding.
 	return server.ServeStdio()
 }

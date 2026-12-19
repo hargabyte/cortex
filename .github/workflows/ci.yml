@@ -45,6 +45,9 @@ jobs:
       - name: Build
         run: go build -v ./cmd/cx
 
+      - name: Check task search across Go, TypeScript and Python
+        run: python3 scripts/eval-search.py ./cx
+
   lint:
     runs-on: ubuntu-latest
 

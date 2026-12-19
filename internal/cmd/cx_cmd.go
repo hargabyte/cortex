@@ -23,6 +23,10 @@ var (
 // registerCxFlags adds the bare-cx dispatcher flags to rootCmd.
 // Called from root.go init() — safe because it only touches rootCmd flags.
 func registerCxFlags() {
+	rootCmd.Flags().Bool("remember", false, "Save this task and scan revision locally for this project")
+	rootCmd.Flags().Bool("resume", false, "Re-run the saved task and show changes since its scan")
+	rootCmd.Flags().Bool("forget", false, "Forget the saved task in this project")
+	rootCmd.Flags().Bool("session-hook", false, "Emit a bounded Codex SessionStart hint and exit")
 	rootCmd.Flags().BoolVar(&cxUI, "ui", false, "Open the guided prompt (also accepts piped input)")
 	rootCmd.Flags().StringVar(&cxSince, "since", "", "Compare with a scan revision or tag")
 	rootCmd.Flags().IntVar(&cxMaxBytes, "max-bytes", 0, "Cap the complete task or file result in bytes")
@@ -54,7 +58,7 @@ func hideOldCommands() {
 	}
 	hiddenCmds := []*cobra.Command{
 		blameCmd, branchCmd, contextCmd, coverageCmd,
-		daemonControlCmd, dbCmd, deadCmd, diffCmd, doctorCmd,
+		daemonControlCmd, dbCmd, deadCmd, diffCmd,
 		guardCmd, guideCmd, helpAgentsCmd, historyCmd, impactCmd,
 		linkCmd, mapCmd, reportCmd, renderCmd, resetCmd, rollbackCmd,
 		safeCmd, showCmd, sqlCmd, staleCmd, tagCmd,
@@ -67,6 +71,12 @@ func hideOldCommands() {
 
 // runCx is the root command's RunE. It auto-detects what to do based on flags and args.
 func runCx(cmd *cobra.Command, args []string) error {
+	if hook, _ := cmd.Flags().GetBool("session-hook"); hook {
+		return sessionHook(cmd)
+	}
+	if handled, err := handleContinuity(cmd, args); handled {
+		return err
+	}
 	if cxUI || (len(args) == 0 && cmd.Flags().NFlag() == 0 && terminal(cmd)) {
 		return runUI(cmd)
 	}

@@ -6,7 +6,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"os"
 	"os/exec"
 	"path/filepath"
 	"sort"
@@ -19,6 +18,7 @@ import (
 	"github.com/anthropics/cx/internal/diff"
 	"github.com/anthropics/cx/internal/graph"
 	"github.com/anthropics/cx/internal/guard"
+	"github.com/anthropics/cx/internal/metrics"
 	"github.com/anthropics/cx/internal/output"
 	"github.com/anthropics/cx/internal/scan"
 	"github.com/anthropics/cx/internal/store"
@@ -33,22 +33,20 @@ func hasStringSuffix(s, suffix string) bool {
 
 // Server wraps the MCP server with cx-specific functionality
 type Server struct {
-	mcpServer    *server.MCPServer
-	store        *store.Store
-	graph        *graph.Graph
-	cxDir        string
-	projectRoot  string
-	tools        map[string]bool
-	lastActivity time.Time
-	timeout      time.Duration
-	mu           sync.RWMutex
-	requestMu    sync.Mutex
+	mcpServer   *server.MCPServer
+	store       *store.Store
+	graph       *graph.Graph
+	cxDir       string
+	projectRoot string
+	tools       map[string]bool
+	requestMu   sync.Mutex
+	readOnly    bool
 }
 
 // Config holds server configuration
 type Config struct {
-	Tools   []string      // Which tools to expose (empty = DefaultTools)
-	Timeout time.Duration // Inactivity timeout (0 = no timeout)
+	ReadOnly bool     // Only query the existing index; no refresh, tag or external tools.
+	Tools    []string // Which tools to expose (empty = DefaultTools)
 }
 
 // DefaultTools is the default set of tools to expose
@@ -66,11 +64,10 @@ func New(cfg Config) (*Server, error) {
 	cxDir := filepath.Join(projectRoot, config.ConfigDirName)
 
 	s := &Server{
-		cxDir:        cxDir,
-		projectRoot:  projectRoot,
-		tools:        make(map[string]bool),
-		lastActivity: time.Now(),
-		timeout:      cfg.Timeout,
+		cxDir:       cxDir,
+		projectRoot: projectRoot,
+		tools:       make(map[string]bool),
+		readOnly:    cfg.ReadOnly,
 	}
 
 	s.mcpServer = server.NewMCPServer("cx", "1.0.0",
@@ -86,6 +83,13 @@ func New(cfg Config) (*Server, error) {
 
 	// Register tools
 	for _, toolName := range toolsToRegister {
+		if cfg.ReadOnly {
+			switch toolName {
+			case "cx_context", "cx_find", "cx_show", "cx_trace", "cx_safe", "cx_diff":
+			default:
+				return nil, fmt.Errorf("tool %s unavailable in read-only mode", toolName)
+			}
+		}
 		if err := s.registerTool(toolName); err != nil {
 			return nil, fmt.Errorf("failed to register tool %s: %w", toolName, err)
 		}
@@ -108,24 +112,34 @@ func (s *Server) withIndex(next server.ToolHandlerFunc) server.ToolHandlerFunc {
 		if err := s.openIndex(req.Params.Name, req.GetArguments()); err != nil {
 			return mcp.NewToolResultError(err.Error()), nil
 		}
-		return next(ctx, req)
+		result, err := next(ctx, req)
+		if err == nil && result != nil && !result.IsError {
+			metrics.Record(metrics.MCP)
+		}
+		return result, err
 	}
 }
 
 func (s *Server) openIndex(name string, args map[string]any) error {
+	if name == "cx_context" && len(args) == 0 {
+		return nil
+	}
+	if s.readOnly && args["refresh"] == true {
+		return fmt.Errorf("read-only server: review changes, then run cx refresh from the CLI")
+	}
 	if s.store == nil {
 		exists, err := store.HasIndex(s.cxDir)
 		if err != nil {
 			return err
 		}
 		if !exists {
-			if name == "cx_context" && (args["refresh"] == true || len(args) == 0) {
+			if name == "cx_context" && args["refresh"] == true {
 				return nil
 			}
 			return fmt.Errorf("no index found: run 'cx scan' first")
 		}
 		open := store.Open
-		if name == "cx_find" || name == "cx_show" || name == "cx_diff" {
+		if s.readOnly || name == "cx_find" || name == "cx_show" || name == "cx_diff" {
 			open = store.OpenExisting
 		}
 		db, err := open(s.cxDir)
@@ -190,36 +204,7 @@ func (s *Server) registerTool(name string) error {
 
 // ServeStdio starts the server using stdio transport
 func (s *Server) ServeStdio() error {
-	// Start timeout checker if timeout is set
-	if s.timeout > 0 {
-		go s.timeoutChecker()
-	}
-
 	return server.ServeStdio(s.mcpServer)
-}
-
-// timeoutChecker monitors for inactivity and exits if timeout exceeded
-func (s *Server) timeoutChecker() {
-	ticker := time.NewTicker(30 * time.Second)
-	defer ticker.Stop()
-
-	for range ticker.C {
-		s.mu.RLock()
-		elapsed := time.Since(s.lastActivity)
-		s.mu.RUnlock()
-
-		if elapsed > s.timeout {
-			fmt.Fprintf(os.Stderr, "cx serve: timeout after %v of inactivity\n", s.timeout)
-			os.Exit(0)
-		}
-	}
-}
-
-// updateActivity updates the last activity timestamp
-func (s *Server) updateActivity() {
-	s.mu.Lock()
-	s.lastActivity = time.Now()
-	s.mu.Unlock()
 }
 
 // Close closes the server and its resources
@@ -238,10 +223,33 @@ func (s *Server) closeIndex() error {
 	return nil
 }
 
+// Probe checks actual protocol routing without executing a configured command,
+// starting a listener, or opening a project database.
+func (s *Server) Probe(ctx context.Context) error {
+	result := s.mcpServer.HandleMessage(ctx, json.RawMessage(`{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}`))
+	data, err := json.Marshal(result)
+	if err != nil {
+		return err
+	}
+	var reply struct {
+		Result struct{ Tools []struct{ Name string } }
+	}
+	if err = json.Unmarshal(data, &reply); err != nil {
+		return err
+	}
+	if len(reply.Result.Tools) != len(s.tools) {
+		return fmt.Errorf("unexpected MCP tool count %d", len(reply.Result.Tools))
+	}
+	for _, tool := range reply.Result.Tools {
+		if !s.tools[tool.Name] {
+			return fmt.Errorf("unexpected MCP tool %s", tool.Name)
+		}
+	}
+	return nil
+}
+
 // ListTools returns the list of registered tools
 func (s *Server) ListTools() []string {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
 
 	tools := make([]string, 0, len(s.tools))
 	for t := range s.tools {
@@ -288,7 +296,7 @@ var toolSchemaRegistry = map[string]ToolSchema{
 	},
 	"cx_context": {
 		Name:        "cx_context",
-		Description: "Start here. Give smart a task or target a file. Read matches, freshness and next actions. Use since to resume.",
+		Description: "Start here before exploring code. Call with no arguments to check the project root, smart for a task, target for a file, or since to resume. Verify stale locations.",
 		Parameters: []ParameterSchema{
 			{Name: "compact", Type: "boolean", Description: "Return ranked locations, freshness and next actions (default true for MCP)"},
 			{Name: "max_bytes", Type: "number", Description: "Maximum UTF-8 bytes in the context result"},
@@ -411,8 +419,6 @@ var toolSchemaRegistry = map[string]ToolSchema{
 
 // GetToolSchemas returns schemas for all registered tools.
 func (s *Server) GetToolSchemas() []ToolSchema {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
 
 	names := make([]string, 0, len(s.tools))
 	for name := range s.tools {
@@ -436,9 +442,7 @@ func Schemas(names []string) []ToolSchema {
 // CallTool dispatches a tool call by name with the given arguments.
 // Returns the JSON result string or an error.
 func (s *Server) CallTool(name string, args map[string]interface{}) (string, error) {
-	s.mu.RLock()
 	registered := s.tools[name]
-	s.mu.RUnlock()
 
 	if !registered {
 		return "", fmt.Errorf("unknown tool: %s (run 'cx call --list' to see available tools)", name)
@@ -645,13 +649,12 @@ func (s *Server) registerImpactTool() error {
 
 // registerContextTool registers the cx_context tool
 func (s *Server) registerContextTool() error {
-	tool := mcp.NewTool("cx_context",
-		mcp.WithDescription("Start here. Give smart a task or target a file. Read matches, freshness and next actions. Use since to resume."),
+	opts := []mcp.ToolOption{
+		mcp.WithDescription("Start here before exploring code. Call with no arguments to check the project root, smart for a task, target for a file, or since to resume. Verify stale locations."),
 		mcp.WithBoolean("compact", mcp.Description("Return ranked locations, freshness and next actions (default true for MCP)")),
 		mcp.WithNumber("max_bytes", mcp.Description("Maximum UTF-8 bytes in the context result")),
 		mcp.WithNumber("offset", mcp.Description("Use next_offset with the same query to continue")),
 		mcp.WithString("since", mcp.Description("Compare committed scans from this Dolt revision or tag")),
-		mcp.WithBoolean("refresh", mcp.Description("Explicitly update the project index before reading. Changes the scan baseline. Default false")),
 		mcp.WithString("smart",
 			mcp.Description("Natural language task description for intent-aware context"),
 		),
@@ -664,8 +667,11 @@ func (s *Server) registerContextTool() error {
 		mcp.WithNumber("depth",
 			mcp.Description("Max hops from entry points (default: 2)"),
 		),
-	)
-
+	}
+	if !s.readOnly {
+		opts = append(opts, mcp.WithBoolean("refresh", mcp.Description("Explicitly update the project index before reading. Changes the scan baseline. Default false")))
+	}
+	tool := mcp.NewTool("cx_context", opts...)
 	s.mcpServer.AddTool(tool, s.handleContext)
 	return nil
 }
@@ -768,7 +774,6 @@ func (s *Server) registerMapTool() error {
 // Tool handlers
 
 func (s *Server) handleDiff(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	s.updateActivity()
 
 	args := req.GetArguments()
 	file, _ := args["file"].(string)
@@ -783,7 +788,6 @@ func (s *Server) handleDiff(ctx context.Context, req mcp.CallToolRequest) (*mcp.
 }
 
 func (s *Server) handleImpact(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	s.updateActivity()
 
 	args := req.GetArguments()
 	target, ok := args["target"].(string)
@@ -810,7 +814,6 @@ func (s *Server) handleImpact(ctx context.Context, req mcp.CallToolRequest) (*mc
 }
 
 func (s *Server) handleContext(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	s.updateActivity()
 	result, err := s.contextArgs(req.GetArguments(), true)
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
@@ -820,7 +823,6 @@ func (s *Server) handleContext(ctx context.Context, req mcp.CallToolRequest) (*m
 }
 
 func (s *Server) handleShow(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	s.updateActivity()
 
 	args := req.GetArguments()
 	name, ok := args["name"].(string)
@@ -844,7 +846,6 @@ func (s *Server) handleShow(ctx context.Context, req mcp.CallToolRequest) (*mcp.
 }
 
 func (s *Server) handleFind(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	s.updateActivity()
 
 	args := req.GetArguments()
 	pattern, ok := args["pattern"].(string)
@@ -868,7 +869,6 @@ func (s *Server) handleFind(ctx context.Context, req mcp.CallToolRequest) (*mcp.
 }
 
 func (s *Server) handleGaps(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	s.updateActivity()
 
 	args := req.GetArguments()
 	keystonesOnly, _ := args["keystones_only"].(bool)
@@ -887,7 +887,6 @@ func (s *Server) handleGaps(ctx context.Context, req mcp.CallToolRequest) (*mcp.
 }
 
 func (s *Server) handleSafe(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	s.updateActivity()
 
 	args := req.GetArguments()
 	target, ok := args["target"].(string)
@@ -911,7 +910,6 @@ func (s *Server) handleSafe(ctx context.Context, req mcp.CallToolRequest) (*mcp.
 }
 
 func (s *Server) handleMap(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	s.updateActivity()
 
 	args := req.GetArguments()
 	path, _ := args["path"].(string)
@@ -1041,10 +1039,15 @@ func (s *Server) available(actions []output.Action) []output.Action {
 
 func (s *Server) contextArgs(args map[string]any, compact bool) (string, error) {
 	if len(args) == 0 {
-		if s.store == nil {
-			return toJSON(map[string]any{"root": s.projectRoot, "index": "missing", "start": "Run cx scan or pass refresh=true to index this project."})
+		exists, err := store.HasIndex(s.cxDir)
+		if err != nil {
+			return "", err
 		}
-		return toJSON(map[string]any{"root": s.projectRoot, "index": "present", "start": "Pass smart with your task, target with a file or since with a scan tag."})
+		if !exists {
+			return toJSON(map[string]any{"root": s.projectRoot, "index": "missing", "start": "Run cx scan in this project."})
+		}
+		freshness, changed := scan.FreshnessHint(s.projectRoot, 70*time.Millisecond)
+		return toJSON(map[string]any{"root": s.projectRoot, "index": "present", "freshness": freshness, "changed_files": changed, "start": "Pass smart with your task, target with a file or since with a scan tag."})
 	}
 	task, _ := args["smart"].(string)
 	target, _ := args["target"].(string)
@@ -1086,7 +1089,10 @@ func (s *Server) contextArgs(args map[string]any, compact bool) (string, error) 
 			return toJSON(result)
 		}
 		if s.store == nil {
-			if err := s.openIndex("cx_context", nil); err != nil {
+			// A first scan owns and closes its temporary connection. Reopen
+			// explicitly here since an empty context request is discovery-only.
+			s.store, err = store.OpenExisting(s.cxDir)
+			if err != nil {
 				return "", err
 			}
 		}
@@ -1704,7 +1710,6 @@ func (s *Server) registerBlameTool() error {
 }
 
 func (s *Server) handleBlame(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	s.updateActivity()
 	args := request.GetArguments()
 	entity, _ := args["entity"].(string)
 	if entity == "" {
@@ -1809,7 +1814,6 @@ func (s *Server) registerTagTool() error {
 }
 
 func (s *Server) handleTag(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	s.updateActivity()
 	args := request.GetArguments()
 	action, _ := args["action"].(string)
 	if action == "" {
@@ -1987,7 +1991,6 @@ func (s *Server) registerTraceTool() error {
 }
 
 func (s *Server) handleTrace(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	s.updateActivity()
 	args := request.GetArguments()
 	from, _ := args["from"].(string)
 	if from == "" {
@@ -2124,7 +2127,6 @@ func (s *Server) registerDeadTool() error {
 }
 
 func (s *Server) handleDead(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	s.updateActivity()
 	args := request.GetArguments()
 	tier := 1
 	if t, ok := args["tier"].(float64); ok {
@@ -2338,7 +2340,6 @@ func (s *Server) registerTestTool() error {
 }
 
 func (s *Server) handleTest(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	s.updateActivity()
 	args := request.GetArguments()
 	mode, _ := args["mode"].(string)
 	if mode == "" {
@@ -2581,7 +2582,6 @@ func (s *Server) registerGuardTool() error {
 }
 
 func (s *Server) handleGuard(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	s.updateActivity()
 	args := request.GetArguments()
 	files, _ := args["files"].(string)
 	staged, specified := args["staged"].(bool)

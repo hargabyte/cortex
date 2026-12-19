@@ -7,6 +7,7 @@ import (
 	"os"
 	"strings"
 
+	"github.com/anthropics/cx/internal/metrics"
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
 )
@@ -56,12 +57,29 @@ func (e commandExit) Error() string { return fmt.Sprintf("exit status %d", e) }
 // Execute adds all child commands to the root command and sets flags appropriately.
 // This is called by main.main(). It only needs to happen once to the rootCmd.
 func Execute() {
-	if err := rootCmd.Execute(); err != nil {
+	cmd, err := rootCmd.ExecuteC()
+	if err != nil {
 		if code, ok := err.(commandExit); ok {
 			os.Exit(int(code))
 		}
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
+	}
+	if os.Getenv("CX_USAGE") == "1" && cmd != nil {
+		switch cmd.Name() {
+		case "cx":
+			if forAgents || (len(cmd.Flags().Args()) == 0 && contextSmart == "" && contextFor == "" && cxSince == "" && !cmd.Flags().Changed("resume")) {
+				metrics.Record(metrics.Discovery)
+			} else {
+				metrics.Record(metrics.Query)
+			}
+		case "find", "show", "call":
+			metrics.Record(metrics.Query)
+		case "scan", "refresh":
+			metrics.Record(metrics.Refresh)
+		case "check":
+			metrics.Record(metrics.Check)
+		}
 	}
 }
 

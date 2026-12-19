@@ -173,7 +173,16 @@ func ProjectRoot(start string) (string, error) {
 	} else if !info.IsDir() {
 		start = filepath.Dir(start)
 	}
+	var module string
 	for dir := start; ; dir = filepath.Dir(dir) {
+		if module == "" {
+			for _, manifest := range []string{"go.mod", "Cargo.toml", "pyproject.toml", "package.json", "pom.xml", "build.gradle"} {
+				if info, err := os.Stat(filepath.Join(dir, manifest)); err == nil && info.Mode().IsRegular() {
+					module = dir
+					break
+				}
+			}
+		}
 		if _, err := os.Stat(filepath.Join(dir, ".git")); err == nil {
 			return dir, nil
 		} else if !os.IsNotExist(err) {
@@ -182,6 +191,9 @@ func ProjectRoot(start string) (string, error) {
 		if filepath.Dir(dir) == dir {
 			break
 		}
+	}
+	if module != "" {
+		return module, nil
 	}
 	cwd, err := os.Getwd()
 	if err != nil {

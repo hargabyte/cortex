@@ -11,18 +11,19 @@ import (
 
 var doctorCmd = &cobra.Command{
 	Use:   "doctor",
-	Short: "Check database health",
-	Long: `Run health checks on the .cx/cortex.db database.
+	Short: "Check project discovery, agent integration and executable conflicts",
+	Long: `Check Codex setup and the current project. Use cx admin doctor for database health.
 
 Checks:
-  - Database integrity (SQLite integrity_check)
-  - Orphan dependencies (referencing deleted entities)
-  - Stale entities (in files that no longer exist)
+  - Executable, index and Codex instructions
+  - Restricted MCP settings and local tool registration
+  - Fast index freshness hint and next step
 
 Examples:
-  cx doctor        # Run all checks
+  cx doctor        # Check agent setup
   cx doctor --fix  # Run checks and auto-fix issues`,
-	RunE: runDoctor,
+	Args: cobra.NoArgs,
+	RunE: runAgentDoctor,
 }
 
 var (

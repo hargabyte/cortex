@@ -5,6 +5,13 @@ All notable changes to Cortex (cx) will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+- Added global Codex instructions, a restricted stdio MCP configuration, an optional SessionStart hint and `cx doctor` integration diagnostics. Database checks remain available through `cx admin doctor`.
+- Added bounded startup freshness hints, pending file markers, match confidence, suggested tests and project-specific `--remember`, `--resume` and `--forget`.
+- Improved identifier matching, keyword and semantic ranking, file diversity and discovery in projects without Git. Added a multi-project search benchmark and opt-in local usage counts.
+- Removed automatic daemon startup from status checks and consolidated MCP into one foreground server. Removed the legacy MCP watcher, PID, stop, status and idle-timeout options. The compatibility command `cx help-agents --format json` now uses the live command schema.
+
 ## [0.8.1] - 2026-12-18
 
 ### Fixed

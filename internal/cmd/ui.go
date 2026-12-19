@@ -91,6 +91,7 @@ func (p *prompt) menu() {
   7  Check impact   8  Command line        q  Quit
 
   Type a number, /find Login, /for auth.go or any cx command.
+  Save with cx "<task>" --remember and return with cx --resume.
   Use 0 to return to this menu.`)
 }
 
@@ -221,7 +222,10 @@ func (p *prompt) call(a output.Action) error {
 			}
 		}
 		for _, m := range b.Matches {
-			fmt.Fprintf(p.out, "  %-24s %s   %s\n", safeLine(m.Name), safeLine(m.Location), safeLine(m.Reason))
+			fmt.Fprintf(p.out, "  %-24s %s   %s (%s)\n", safeLine(m.Name), safeLine(m.Location), safeLine(m.Reason), safeLine(m.Confidence))
+		}
+		for _, test := range b.Tests {
+			fmt.Fprintln(p.out, "    test", safeLine(test))
 		}
 		for _, w := range b.Warnings {
 			fmt.Fprintln(p.out, "  !", safeLine(w))

@@ -394,7 +394,8 @@ func TestSplitCamelCase(t *testing.T) {
 	}{
 		{"LoginHandler", []string{"login", "handler"}},
 		{"handleUserLogin", []string{"handle", "user", "login"}},
-		{"APIClient", []string{"a", "p", "i", "client"}}, // Each capital is split
+		{"APIClient", []string{"api", "client"}},
+		{"parse_HTTPResponse", []string{"parse", "http", "response"}},
 		{"simple", []string{"simple"}},
 		{"A", []string{"a"}},
 		{"", []string{}},

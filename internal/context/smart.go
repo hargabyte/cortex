@@ -96,6 +96,8 @@ type SmartContextResult struct {
 
 // SmartContextOptions configures the smart context assembly.
 type SmartContextOptions struct {
+	// Use recent local edits only to break ties between equally relevant hits.
+	Pending         map[string]string
 	TaskDescription string  // Natural language task description
 	Budget          int     // Token budget (default: 4000)
 	Depth           int     // Max hops from entry points (default: 2)
@@ -255,6 +257,7 @@ func (sc *SmartContext) Assemble() (*SmartContextResult, error) {
 		}
 	}
 
+	entryPoints = diversify(entryPoints, intent)
 	// Limit entry points after merging
 	maxEntryPoints := 10
 	if len(entryPoints) > maxEntryPoints {
@@ -402,13 +405,13 @@ func extractKeywordsWithIdentifiers(desc string) (generic []string, identifiers 
 	genericSet := make(map[string]bool)
 	identifierSet := make(map[string]bool)
 
-	for _, word := range words {
+	for i, word := range words {
 		// Clean punctuation
 		cleanWord := strings.Trim(word, ".,;:!?\"'()[]{}/<>")
 		lowerWord := strings.ToLower(cleanWord)
 
 		// Skip short words, stop words, and action words
-		if len(lowerWord) < 3 || stopWords[lowerWord] || actionWords[lowerWord] {
+		if len(lowerWord) < 3 || stopWords[lowerWord] || (actionWords[lowerWord] && (i == 0 || lowerWord != "change" && lowerWord != "test")) {
 			continue
 		}
 
@@ -586,16 +589,28 @@ func (sc *SmartContext) findEntryPoints(intent *Intent) ([]*EntryPoint, error) {
 		}
 	}
 
-	// Sort by relevance
+	// Preserve exact identifiers; score evidence from names, paths and source
+	// before letting graph centrality break ties.
+	for _, ep := range entryPoints {
+		if ep.Source != SourceExplicitMention && ep.Entity != nil {
+			ep.Relevance += textEvidence(ep.Entity, intent)
+		}
+	}
 	sort.SliceStable(entryPoints, func(i, j int) bool {
 		if (entryPoints[i].Source == SourceExplicitMention) != (entryPoints[j].Source == SourceExplicitMention) {
 			return entryPoints[i].Source == SourceExplicitMention
 		}
-		// Keystones first, then by relevance
-		if entryPoints[i].IsKeystone != entryPoints[j].IsKeystone {
+		if entryPoints[i].IsKeystone != entryPoints[j].IsKeystone && entryPoints[i].Relevance == entryPoints[j].Relevance {
 			return entryPoints[i].IsKeystone
 		}
 		if entryPoints[i].Relevance == entryPoints[j].Relevance {
+			if sc.options.Pending != nil {
+				left := sc.options.Pending[entryPoints[i].Entity.FilePath] == "modified"
+				right := sc.options.Pending[entryPoints[j].Entity.FilePath] == "modified"
+				if left != right {
+					return left
+				}
+			}
 			return entryPoints[i].ID < entryPoints[j].ID
 		}
 		return entryPoints[i].Relevance > entryPoints[j].Relevance
@@ -603,8 +618,8 @@ func (sc *SmartContext) findEntryPoints(intent *Intent) ([]*EntryPoint, error) {
 
 	// Limit entry points
 	maxEntryPoints := 10
-	if len(entryPoints) > maxEntryPoints {
-		entryPoints = entryPoints[:maxEntryPoints]
+	if len(entryPoints) > maxEntryPoints*2 {
+		entryPoints = entryPoints[:maxEntryPoints*2]
 	}
 
 	return entryPoints, nil
@@ -629,6 +644,7 @@ func mergeEntryPoints(keywordEPs, semanticEPs []*EntryPoint) []*EntryPoint {
 	for _, ep := range semanticEPs {
 		if existing, ok := merged[ep.ID]; ok {
 			if existing.Source == SourceExplicitMention {
+				existing.SemanticScore = ep.SemanticScore
 				continue
 			}
 			// Entity found by both - combine scores
@@ -682,7 +698,7 @@ func hybridScore(ep *EntryPoint, weights HybridWeights, maxPageRank float64) flo
 
 	case SourceExplicitMention:
 		// Explicit mentions get boosted score
-		return ep.Relevance * 1.5
+		return ep.Relevance*1.5 + weights.Semantic*ep.SemanticScore
 
 	default:
 		return ep.Relevance
@@ -708,12 +724,12 @@ func applyHybridScoring(entryPoints []*EntryPoint, weights HybridWeights) []*Ent
 		ep.Relevance = hybridScore(ep, weights, maxPageRank)
 	}
 
-	// Sort by final relevance score, with keystones having priority
+	// A central but unrelated utility should not displace a stronger match.
 	sort.Slice(entryPoints, func(i, j int) bool {
 		if (entryPoints[i].Source == SourceExplicitMention) != (entryPoints[j].Source == SourceExplicitMention) {
 			return entryPoints[i].Source == SourceExplicitMention
 		}
-		if entryPoints[i].IsKeystone != entryPoints[j].IsKeystone {
+		if entryPoints[i].IsKeystone != entryPoints[j].IsKeystone && entryPoints[i].Relevance == entryPoints[j].Relevance {
 			return entryPoints[i].IsKeystone
 		}
 		if entryPoints[i].Relevance == entryPoints[j].Relevance {
@@ -1097,8 +1113,16 @@ func splitCamelCase(s string) []string {
 	var words []string
 	var current []rune
 
-	for _, r := range s {
-		if unicode.IsUpper(r) && len(current) > 0 {
+	runes := []rune(s)
+	for i, r := range runes {
+		if !unicode.IsLetter(r) && !unicode.IsDigit(r) {
+			if len(current) > 0 {
+				words = append(words, string(current))
+				current = nil
+			}
+			continue
+		}
+		if unicode.IsUpper(r) && len(current) > 0 && (!unicode.IsUpper(runes[i-1]) || (i+1 < len(runes) && unicode.IsLower(runes[i+1]))) {
 			words = append(words, string(current))
 			current = []rune{unicode.ToLower(r)}
 		} else {

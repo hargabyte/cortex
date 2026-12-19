@@ -23,15 +23,18 @@ type Request struct {
 }
 
 type Match struct {
-	Name     string `json:"name" yaml:"name"`
-	Location string `json:"location" yaml:"location"`
-	Reason   string `json:"reason" yaml:"reason"`
-	ID       string `json:"id" yaml:"id"`
-	Callers  int    `json:"callers,omitempty" yaml:"callers,omitempty"`
-	entity   *store.Entity
+	Confidence string `json:"confidence" yaml:"confidence"`
+	Pending    string `json:"pending,omitempty" yaml:"pending,omitempty"`
+	Name       string `json:"name" yaml:"name"`
+	Location   string `json:"location" yaml:"location"`
+	Reason     string `json:"reason" yaml:"reason"`
+	ID         string `json:"id" yaml:"id"`
+	Callers    int    `json:"callers,omitempty" yaml:"callers,omitempty"`
+	entity     *store.Entity
 }
 
 type Brief struct {
+	Tests        []string          `json:"suggested_tests,omitempty" yaml:"suggested_tests,omitempty"`
 	Revision     string            `json:"revision" yaml:"revision"`
 	Freshness    string            `json:"freshness" yaml:"freshness"`
 	ChangedFiles int               `json:"changed_files" yaml:"changed_files"`
@@ -69,6 +72,10 @@ func BuildBrief(db *store.Store, g *graph.Graph, req Request) (*Brief, error) {
 	if len(drift) > 0 {
 		b.Freshness = "stale"
 	}
+	pending := map[string]string{}
+	for _, change := range drift {
+		pending[change.Path] = change.Status
+	}
 	seen := map[string]bool{}
 	add := func(e *store.Entity, reason string, cost int) {
 		if e == nil || seen[e.ID] {
@@ -80,11 +87,23 @@ func BuildBrief(db *store.Store, g *graph.Graph, req Request) (*Brief, error) {
 			return
 		}
 		b.Estimated += cost
-		b.Matches = append(b.Matches, Match{e.Name, formatLocation(e), reason, e.ID, g.InDegree(e.ID), e})
+		confidence := "medium"
+		switch reason {
+		case "exact symbol", "symbol phrase", "all terms in symbol", "target":
+			confidence = "high"
+		default:
+			if strings.HasPrefix(reason, "Keyword match:") {
+				confidence = "low"
+			}
+		}
+		if pending[e.FilePath] != "" {
+			confidence = "low"
+		}
+		b.Matches = append(b.Matches, Match{Name: e.Name, Location: formatLocation(e), Reason: reason, ID: e.ID, Callers: g.InDegree(e.ID), entity: e, Confidence: confidence, Pending: pending[e.FilePath]})
 	}
 	switch {
 	case req.Task != "":
-		sc := NewSmartContext(db, g, SmartContextOptions{TaskDescription: req.Task, Budget: req.Budget, Depth: req.Depth})
+		sc := NewSmartContext(db, g, SmartContextOptions{TaskDescription: req.Task, Budget: req.Budget, Depth: req.Depth, Pending: pending})
 		defer sc.Close()
 		result, err := sc.Assemble()
 		if err != nil {
@@ -145,7 +164,14 @@ func BuildBrief(db *store.Store, g *graph.Graph, req Request) (*Brief, error) {
 		}
 	}
 	if len(b.Matches) > 0 {
-		b.Next = NextActions(b.Matches[0].entity)
+		top := b.Matches[0]
+		if top.Pending == "" {
+			b.Next = NextActions(top.entity)
+			b.Tests = suggestTests(db, g, top.entity, pending)
+		} else {
+			b.Warnings = append(b.Warnings, "Top location is from the previous scan. Review edits before cx refresh.")
+			b.Next = nil
+		}
 	}
 	if req.Since != "" {
 		history, err := scan.Compare(db, req.Since, revision)
@@ -205,8 +231,13 @@ func (b Brief) Encode(req Request, format string) ([]byte, error) {
 		page.Changes = b.Changes[a:z]
 		a, z = take(len(b.Matches))
 		page.Matches = b.Matches[a:z]
+		if a > 0 || len(page.Matches) == 0 || !actions {
+			page.Tests = nil
+		}
 		if len(b.Matches) > 0 {
 			if len(page.Matches) == 0 {
+				page.Next = nil
+			} else if page.Matches[0].Pending != "" {
 				page.Next = nil
 			} else if a > 0 {
 				// Keep MCP's tool allowlist when the first visible result changes.

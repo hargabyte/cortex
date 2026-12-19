@@ -113,21 +113,17 @@ func runStatusOnce(cmd *cobra.Command) error {
 		fmt.Fprintln(cmd.OutOrStdout(), "            Run 'cx init && cx scan' to initialize")
 		fmt.Fprintln(cmd.OutOrStdout(), "")
 		fmt.Fprintln(cmd.OutOrStdout(), "  Daemon:   not running")
-		fmt.Fprintln(cmd.OutOrStdout(), "            Will auto-start on next command")
 		return nil
 	}
 
 	output.Database.Initialized = true
 	output.Database.Path = cxDir
 
-	// Check daemon connection status
-	client := ensureDaemon()
-	output.Daemon.Connected = (client != nil)
-
 	// Try to get daemon status
 	daemonStatus, err := daemon.GetDaemonStatus("")
 	if err == nil && daemonStatus != nil && daemonStatus.Running {
 		output.Daemon.Running = true
+		output.Daemon.Connected = true
 		output.Daemon.PID = daemonStatus.PID
 		output.Daemon.SocketPath = daemonStatus.SocketPath
 		output.Daemon.Uptime = formatStatusDuration(daemonStatus.Uptime)
@@ -176,7 +172,7 @@ func runStatusOnce(cmd *cobra.Command) error {
 	if output.Daemon.Running {
 		fmt.Fprintf(cmd.OutOrStdout(), "  Daemon:   running (pid %d)\n", output.Daemon.PID)
 		if output.Daemon.Connected {
-			fmt.Fprintln(cmd.OutOrStdout(), "            connected (commands use daemon mode)")
+			fmt.Fprintln(cmd.OutOrStdout(), "            responded to status probe")
 		} else {
 			fmt.Fprintln(cmd.OutOrStdout(), "            not connected (commands use direct DB mode)")
 		}
@@ -187,11 +183,7 @@ func runStatusOnce(cmd *cobra.Command) error {
 		}
 	} else {
 		fmt.Fprintln(cmd.OutOrStdout(), "  Daemon:   not running")
-		if output.Daemon.Connected {
-			fmt.Fprintln(cmd.OutOrStdout(), "            connected (will auto-start on next command)")
-		} else {
-			fmt.Fprintln(cmd.OutOrStdout(), "            commands use direct DB mode")
-		}
+		fmt.Fprintln(cmd.OutOrStdout(), "            commands use direct DB mode")
 	}
 	fmt.Fprintln(cmd.OutOrStdout(), "")
 

@@ -89,7 +89,7 @@ type fileScanResult struct {
 	unchanged   bool // true if file was unchanged and skipped (entities should be preserved)
 }
 
-func (o Options) run(scanPath string, storeDB *store.Store, result *Summary) error {
+func (o Options) run(scanPath string, storeDB *store.Store, result *Summary) (runErr error) {
 	scanStartTime := time.Now()
 	if o.Progress == nil {
 		o.Progress = io.Discard
@@ -246,6 +246,16 @@ func (o Options) run(scanPath string, storeDB *store.Store, result *Summary) err
 	// Track files already scanned to avoid processing the same file with multiple languages.
 	// This is important for .h files which can match both C and C++ in mixed projects.
 	scannedFiles := make(map[string]bool)
+	stamps := make(map[string]stamp)
+	if !o.DryRun {
+		defer func() {
+			if runErr == nil && isFullScan && o.Lang == "" && len(o.Exclude) == 0 && !o.NoAutoExclude {
+				saveHint(cxDir, stamps)
+			} else if result.Revision != "" && result.Revision != result.Before {
+				_ = os.Remove(filepath.Join(cxDir, manifestName))
+			}
+		}()
+	}
 
 	for _, lang := range languages {
 		var filePaths []string
@@ -277,6 +287,9 @@ func (o Options) run(scanPath string, storeDB *store.Store, result *Summary) err
 				return nil
 			}
 
+			if rel, err := filepath.Rel(projectRoot, path); err == nil {
+				stamps[filepath.ToSlash(rel)] = fileStamp(info)
+			}
 			filePaths = append(filePaths, path)
 			return nil
 		})

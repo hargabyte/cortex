@@ -31,6 +31,16 @@ var modelFiles = []modelFile{
 
 func ensureModel(cache string) (string, error) {
 	dir := filepath.Join(cache, strings.ReplaceAll(DefaultModel, "/", "_"))
+	if os.Getenv("CX_MCP_CHILD") == "1" {
+		// Stdio requests may use a local model, never fetch one or start a helper.
+		for _, f := range modelFiles {
+			info, err := os.Stat(filepath.Join(dir, filepath.Base(f.path)))
+			if err != nil || !info.Mode().IsRegular() || info.Size() != f.size {
+				return "", fmt.Errorf("missing local model, run cx scan --embed from the CLI")
+			}
+		}
+		return dir, nil
+	}
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		return "", err
 	}

@@ -102,7 +102,7 @@ type EnsureDaemonResult struct {
 //	}
 func EnsureDaemon(opts EnsureDaemonOptions) (*EnsureDaemonResult, error) {
 	// Spawn storm guard: if we're a daemon child process, never re-spawn.
-	if os.Getenv("CX_DAEMON_CHILD") == "1" {
+	if os.Getenv("CX_DAEMON_CHILD") == "1" || os.Getenv("CX_MCP_CHILD") == "1" {
 		if opts.WithFallback {
 			return &EnsureDaemonResult{UsingFallback: true}, nil
 		}

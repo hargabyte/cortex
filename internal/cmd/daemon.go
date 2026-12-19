@@ -2,21 +2,12 @@
 package cmd
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
 	"os"
-	"os/signal"
-	"path/filepath"
-	"strconv"
-	"strings"
-	"syscall"
 	"time"
 
-	"github.com/anthropics/cx/internal/config"
 	"github.com/anthropics/cx/internal/daemon"
-	"github.com/anthropics/cx/internal/mcp"
-	"github.com/anthropics/cx/internal/scan"
 	"github.com/spf13/cobra"
 	"gopkg.in/yaml.v3"
 )
@@ -28,7 +19,7 @@ var daemonControlCmd = &cobra.Command{
 	Long: `Control the CX background daemon for live code graph updates and MCP server.
 
 The daemon runs in the background and keeps the code graph up-to-date.
-Commands automatically start the daemon when needed.
+Start it explicitly when needed. MCP runs in the foreground and is independent.
 
 Subcommands:
   status   Show daemon status
@@ -94,46 +85,8 @@ Examples:
 	RunE: runDaemonControlStart,
 }
 
-// daemonMCPCmd starts the MCP server
-var daemonMCPCmd = &cobra.Command{
-	Use:   "mcp",
-	Short: "Start MCP server for AI agent integration",
-	Long: `Start an MCP (Model Context Protocol) server for AI agent integration.
-
-This allows AI agents like Claude Code to query the code graph through MCP tools
-instead of spawning CLI commands. Use this when doing heavy iterative work
-where repeated CLI calls would be wasteful.
-
-Philosophy: CLI for discovery, MCP for iteration.
-
-Usage Pattern:
-  Session start:        cx prime, cx map...        (fast CLI)
-  Heavy iterative work: cx daemon mcp              (start server)
-  Work work work...     (tools stay loaded)
-  Done:                 cx daemon mcp --stop       (or auto-timeout)
-
-Available Tools:
-  cx_diff      Show changes since last scan
-  cx_impact    Analyze blast radius of changes
-  cx_context   Smart context assembly
-  cx_show      Entity details
-  cx_find      Search entities
-  cx_gaps      Coverage gap analysis
-
-Daemon Mode:
-  Use --watch to enable filesystem watching. The server will automatically
-  rescan changed files and keep the code graph up-to-date in real-time.
-
-Examples:
-  cx daemon mcp                           # Start with default tools
-  cx daemon mcp --watch                   # Start with filesystem watching
-  cx daemon mcp --tools diff,impact       # Start with specific tools only
-  cx daemon mcp --timeout 30m             # Auto-stop after 30 minutes
-  cx daemon mcp --status                  # Check if server is running
-  cx daemon mcp --stop                    # Stop running server
-  cx daemon mcp --list-tools              # Show available tools`,
-	RunE: runDaemonMCP,
-}
+// Retain the old spelling with the foreground-only lifecycle of cx serve.
+var daemonMCPCmd = &cobra.Command{Use: "mcp", Short: "Alias of cx serve", Args: cobra.NoArgs, RunE: runServe}
 
 // Flags for daemon start
 var (
@@ -142,16 +95,6 @@ var (
 	daemonStartIdleTimeout     string
 	daemonStartProject         string
 	daemonStartCXDir           string
-)
-
-// Flags for daemon mcp
-var (
-	daemonMCPTools     string
-	daemonMCPTimeout   string
-	daemonMCPStatus    bool
-	daemonMCPStop      bool
-	daemonMCPListTools bool
-	daemonMCPWatch     bool
 )
 
 func init() {
@@ -170,13 +113,6 @@ func init() {
 	daemonControlStartCmd.Flags().StringVar(&daemonStartProject, "project", "", "Project root path")
 	daemonControlStartCmd.Flags().StringVar(&daemonStartCXDir, "cx-dir", "", "CX directory path (.cx)")
 
-	// MCP command flags
-	daemonMCPCmd.Flags().StringVar(&daemonMCPTools, "tools", "", "Comma-separated list of tools to expose (default: diff,impact,context,show)")
-	daemonMCPCmd.Flags().StringVar(&daemonMCPTimeout, "timeout", "30m", "Inactivity timeout (0 for no timeout)")
-	daemonMCPCmd.Flags().BoolVar(&daemonMCPStatus, "status", false, "Check if MCP server is running")
-	daemonMCPCmd.Flags().BoolVar(&daemonMCPStop, "stop", false, "Stop running MCP server")
-	daemonMCPCmd.Flags().BoolVar(&daemonMCPListTools, "list-tools", false, "List available MCP tools")
-	daemonMCPCmd.Flags().BoolVar(&daemonMCPWatch, "watch", false, "Enable filesystem watching for auto-rescan")
 }
 
 // runDaemonControlStatus shows the daemon status
@@ -364,373 +300,4 @@ func runDaemonControlStart(cmd *cobra.Command, args []string) error {
 	// Run blocks until shutdown
 	fmt.Fprintln(os.Stderr, "Starting daemon in foreground (Ctrl+C to stop)...")
 	return d.Run()
-}
-
-// runDaemonMCP runs the MCP server
-func runDaemonMCP(cmd *cobra.Command, args []string) error {
-	// Deprecation warning
-	fmt.Fprintln(os.Stderr, "DEPRECATED: 'cx daemon mcp' is deprecated. Use 'cx serve' instead.")
-	fmt.Fprintln(os.Stderr, "The new 'cx serve' command is simpler and has more tools available.")
-	fmt.Fprintln(os.Stderr, "This command will be removed in a future version.")
-	fmt.Fprintln(os.Stderr, "")
-
-	// Handle --list-tools
-	if daemonMCPListTools {
-		fmt.Println("Available MCP tools:")
-		fmt.Println()
-		fmt.Println("  cx_diff      Show changes since last scan")
-		fmt.Println("  cx_impact    Analyze blast radius of changes")
-		fmt.Println("  cx_context   Smart context assembly")
-		fmt.Println("  cx_show      Entity details")
-		fmt.Println("  cx_find      Search entities")
-		fmt.Println("  cx_gaps      Coverage gap analysis")
-		fmt.Println()
-		fmt.Println("Default set: diff, impact, context, show")
-		return nil
-	}
-
-	// Handle --status
-	if daemonMCPStatus {
-		return checkMCPServerStatus()
-	}
-
-	// Handle --stop
-	if daemonMCPStop {
-		return stopMCPServer()
-	}
-
-	// Parse timeout
-	timeout, err := parseMCPDuration(daemonMCPTimeout)
-	if err != nil {
-		return fmt.Errorf("invalid timeout: %w", err)
-	}
-
-	// Parse tools
-	var tools []string
-	if daemonMCPTools != "" {
-		for _, t := range strings.Split(daemonMCPTools, ",") {
-			t = strings.TrimSpace(t)
-			if t != "" {
-				// Allow shorthand (diff -> cx_diff)
-				if !strings.HasPrefix(t, "cx_") {
-					t = "cx_" + t
-				}
-				tools = append(tools, t)
-			}
-		}
-	}
-
-	// Create and start server
-	cfg := mcp.Config{
-		Tools:   tools,
-		Timeout: timeout,
-	}
-
-	server, err := mcp.New(cfg)
-	if err != nil {
-		return fmt.Errorf("failed to create MCP server: %w", err)
-	}
-	defer server.Close()
-
-	// Write PID file
-	if err := writeMCPPIDFile(); err != nil {
-		fmt.Fprintf(os.Stderr, "warning: could not write PID file: %v\n", err)
-	}
-	defer removeMCPPIDFile()
-
-	// Handle signals for graceful shutdown
-	sigChan := make(chan os.Signal, 1)
-	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
-	go func() {
-		<-sigChan
-		fmt.Fprintf(os.Stderr, "\ncx daemon mcp: shutting down\n")
-		server.Close()
-		removeMCPPIDFile()
-		os.Exit(0)
-	}()
-
-	// Log startup info to stderr (stdout is for MCP protocol)
-	fmt.Fprintf(os.Stderr, "cx daemon mcp: starting MCP server\n")
-	fmt.Fprintf(os.Stderr, "cx daemon mcp: tools: %v\n", server.ListTools())
-	if timeout > 0 {
-		fmt.Fprintf(os.Stderr, "cx daemon mcp: timeout: %v\n", timeout)
-	}
-	if daemonMCPWatch {
-		fmt.Fprintf(os.Stderr, "cx daemon mcp: watch mode enabled - will auto-rescan on file changes\n")
-
-		// Start file watcher in background
-		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
-
-		go func() {
-			if err := watchForChanges(ctx); err != nil {
-				fmt.Fprintf(os.Stderr, "cx daemon mcp: watcher error: %v\n", err)
-			}
-		}()
-
-		// Cancel watcher on shutdown
-		go func() {
-			<-sigChan
-			cancel()
-		}()
-	}
-
-	// Start serving
-	return server.ServeStdio()
-}
-
-func parseMCPDuration(s string) (time.Duration, error) {
-	if s == "0" || s == "" {
-		return 0, nil
-	}
-	return time.ParseDuration(s)
-}
-
-func getMCPPIDFilePath() (string, error) {
-	cxDir, err := config.FindConfigDir(".")
-	if err != nil {
-		return "", err
-	}
-	return filepath.Join(cxDir, "mcp.pid"), nil
-}
-
-func writeMCPPIDFile() error {
-	pidPath, err := getMCPPIDFilePath()
-	if err != nil {
-		return err
-	}
-	return os.WriteFile(pidPath, []byte(strconv.Itoa(os.Getpid())), 0644)
-}
-
-func removeMCPPIDFile() {
-	pidPath, err := getMCPPIDFilePath()
-	if err != nil {
-		return
-	}
-	os.Remove(pidPath)
-}
-
-func checkMCPServerStatus() error {
-	pidPath, err := getMCPPIDFilePath()
-	if err != nil {
-		fmt.Println("Status: not running (cx not initialized)")
-		return nil
-	}
-
-	data, err := os.ReadFile(pidPath)
-	if err != nil {
-		fmt.Println("Status: not running")
-		return nil
-	}
-
-	pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
-	if err != nil {
-		fmt.Println("Status: not running (invalid PID file)")
-		return nil
-	}
-
-	// Check if process exists
-	process, err := os.FindProcess(pid)
-	if err != nil {
-		fmt.Println("Status: not running")
-		removeMCPPIDFile()
-		return nil
-	}
-
-	// On Unix, FindProcess always succeeds, so we need to send signal 0 to check
-	err = process.Signal(syscall.Signal(0))
-	if err != nil {
-		fmt.Println("Status: not running (stale PID file)")
-		removeMCPPIDFile()
-		return nil
-	}
-
-	fmt.Printf("Status: running (PID %d)\n", pid)
-	return nil
-}
-
-func stopMCPServer() error {
-	pidPath, err := getMCPPIDFilePath()
-	if err != nil {
-		return fmt.Errorf("cx not initialized")
-	}
-
-	data, err := os.ReadFile(pidPath)
-	if err != nil {
-		fmt.Println("No MCP server running")
-		return nil
-	}
-
-	pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
-	if err != nil {
-		removeMCPPIDFile()
-		return fmt.Errorf("invalid PID file")
-	}
-
-	process, err := os.FindProcess(pid)
-	if err != nil {
-		removeMCPPIDFile()
-		fmt.Println("No MCP server running")
-		return nil
-	}
-
-	// Send SIGTERM for graceful shutdown
-	err = process.Signal(syscall.SIGTERM)
-	if err != nil {
-		removeMCPPIDFile()
-		fmt.Println("MCP server already stopped")
-		return nil
-	}
-
-	fmt.Printf("Stopped MCP server (PID %d)\n", pid)
-	return nil
-}
-
-// watchForChanges watches for file changes and triggers rescans.
-// Uses polling-based approach to detect changes without external dependencies.
-func watchForChanges(ctx context.Context) error {
-	// Get project root
-	projectRoot, err := config.IndexRoot(".")
-	if err != nil {
-		return fmt.Errorf("get working directory: %w", err)
-	}
-
-	// Track last modification times
-	fileModTimes := make(map[string]time.Time)
-
-	// Initial scan to populate file mod times
-	scanFiles := func() (map[string]time.Time, error) {
-		modTimes := make(map[string]time.Time)
-		err := filepath.Walk(projectRoot, func(path string, info os.FileInfo, err error) error {
-			if err != nil {
-				return nil // Skip errors
-			}
-
-			// Skip directories
-			if info.IsDir() {
-				base := filepath.Base(path)
-				// Skip hidden directories, vendor, node_modules
-				if strings.HasPrefix(base, ".") && base != "." {
-					return filepath.SkipDir
-				}
-				if base == "vendor" || base == "node_modules" {
-					return filepath.SkipDir
-				}
-				return nil
-			}
-
-			// Only track source files
-			if isWatchableSourceFile(path) {
-				modTimes[path] = info.ModTime()
-			}
-
-			return nil
-		})
-		return modTimes, err
-	}
-
-	// Initial scan
-	fileModTimes, err = scanFiles()
-	if err != nil {
-		return fmt.Errorf("initial file scan: %w", err)
-	}
-
-	fmt.Fprintf(os.Stderr, "cx daemon mcp: watching %d source files for changes (polling every 2s)\n", len(fileModTimes))
-
-	// Poll for changes every 2 seconds
-	ticker := time.NewTicker(2 * time.Second)
-	defer ticker.Stop()
-
-	// Debounce: wait 500ms after last change before triggering rescan
-	var debounceTimer *time.Timer
-	var pendingRescan bool
-
-	triggerRescan := func() {
-		fmt.Fprintf(os.Stderr, "cx daemon mcp: file changes detected, rescanning...\n")
-
-		// Run cx scan
-		if _, err := scan.Run(projectRoot, scan.Options{Incremental: true}); err != nil {
-			fmt.Fprintf(os.Stderr, "cx daemon mcp: rescan failed: %v\n", err)
-		} else {
-			fmt.Fprintf(os.Stderr, "cx daemon mcp: rescan complete\n")
-		}
-	}
-
-	for {
-		select {
-		case <-ctx.Done():
-			if debounceTimer != nil {
-				debounceTimer.Stop()
-			}
-			return nil
-
-		case <-ticker.C:
-			// Check for file changes
-			currentModTimes, err := scanFiles()
-			if err != nil {
-				fmt.Fprintf(os.Stderr, "cx daemon mcp: file scan error: %v\n", err)
-				continue
-			}
-
-			// Detect changes
-			hasChanges := false
-			var changedFiles []string
-
-			// Check for modified or new files
-			for path, modTime := range currentModTimes {
-				if lastModTime, exists := fileModTimes[path]; !exists {
-					hasChanges = true
-					changedFiles = append(changedFiles, filepath.Base(path))
-				} else if modTime.After(lastModTime) {
-					hasChanges = true
-					changedFiles = append(changedFiles, filepath.Base(path))
-				}
-			}
-
-			// Check for removed files
-			if !hasChanges {
-				for path := range fileModTimes {
-					if _, exists := currentModTimes[path]; !exists {
-						hasChanges = true
-						changedFiles = append(changedFiles, filepath.Base(path))
-						break
-					}
-				}
-			}
-
-			if hasChanges {
-				fmt.Fprintf(os.Stderr, "cx daemon mcp: detected changes in %d file(s): %v\n", len(changedFiles), changedFiles)
-
-				// Update our tracking
-				fileModTimes = currentModTimes
-
-				// Set pending rescan flag
-				pendingRescan = true
-
-				// Reset debounce timer
-				if debounceTimer != nil {
-					debounceTimer.Stop()
-				}
-				debounceTimer = time.AfterFunc(500*time.Millisecond, func() {
-					if pendingRescan {
-						triggerRescan()
-						pendingRescan = false
-					}
-				})
-			}
-		}
-	}
-}
-
-// isWatchableSourceFile checks if a file is a source code file based on extension.
-func isWatchableSourceFile(path string) bool {
-	ext := strings.ToLower(filepath.Ext(path))
-	switch ext {
-	case ".go", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs",
-		".java", ".rs", ".py", ".c", ".h", ".cpp", ".cc", ".cxx",
-		".hpp", ".hh", ".hxx", ".cs", ".php", ".kt", ".kts", ".rb", ".rake":
-		return true
-	default:
-		return false
-	}
 }

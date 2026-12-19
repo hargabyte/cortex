@@ -122,6 +122,24 @@ On Windows with MinGW GCC in PATH, set `$env:CGO_ENABLED = "1"` and run `go buil
 
 ## Agent Setup
 
+### Use Cortex across Codex projects
+
+From a stable installation on your PATH, preview the integration and install it once.
+
+```bash
+cx setup --global                  # Preview both files
+cx setup --global --write          # Install the instructions and restricted MCP server
+cx doctor                          # Check the active binary, setup and local protocol
+```
+
+Open a new Codex session. The global guide asks the agent to check the current root with `cx --for-agents` at the start of coding work. Each project keeps its own index. Run `cx scan` once in a new project.
+
+The integration uses `CODEX_HOME` or `~/.codex`. It updates a marked section of `AGENTS.md` (or a nonempty `AGENTS.override.md`) and a managed block in `config.toml`. The MCP entry pins the absolute executable and inherits the session working directory. Confirm the root with an empty `cx_context` call. If the root differs or a tool is unavailable, use the CLI from the correct project.
+
+- To include a two-second, read-only session reminder, run `cx setup --global --hook --write`. Review the command in Codex when prompted. It sends a fixed hint without reading source text, starting a server or scanning.
+- To remove the optional hook while keeping MCP, repeat `cx setup --global --write`.
+- To remove both managed sections, use `cx setup --global --remove --write`. Start a new session after changing configuration.
+
 ### Leave a reminder in the project
 
 Run setup from the repository root. Preview the instructions first, then choose the files your agents read.
@@ -143,7 +161,9 @@ cx --full                           # Open the graph and show counts and key sym
 cx "fix login failures" --format json --max-bytes 2400
 ```
 
-Read `freshness` before acting on a result. When it says `stale`, check `worktree` for pending edits. Each match includes a source location and a reason. The `next` array offers up to three structured actions.
+Startup checks file metadata within a short time budget. A hint of `likely_current` is provisional. Older indexes and incomplete checks report `unknown`. A full scan or refresh creates the metadata for later sessions.
+
+Task queries compare file contents. If `freshness` is `stale`, inspect `worktree` and review edits before refreshing. Matches include a location, reason and qualitative confidence. A `pending` marker means a file has changed or disappeared. Cortex withholds suggested actions for a stale top location. `suggested_tests` favors callers in test files, then nearby tests. Verify the source and run the tests.
 
 For example, with `jq` installed, send the first suggested action back to Cortex.
 
@@ -177,6 +197,16 @@ Task and file results default to YAML. Choose `--format json` for machine-readab
 | `--offset N` | Continue with the returned `next_offset` using the same query and revision. |
 | `--full` | Request the extended view for a task or file. |
 | `--since TAG` | Include relevant changes since a saved scan. |
+
+### Pick up a task in a new session
+
+```bash
+cx "fix login failures" --remember
+cx --resume                         # Re-run the query and show changes since the saved revision
+cx --forget                         # Delete the project bookmark
+```
+
+Only `--remember` saves a task. It stores one query and scan revision per project in the OS user cache under `cortex/tasks`. Keep sensitive text out of saved queries.
 
 ### `cx scan` and `cx refresh` — Keep the graph current
 
@@ -252,6 +282,7 @@ cx admin doctor                     # Diagnose problems
 Start the server in your project directory. An MCP client can then call Cortex directly.
 
 ```bash
+cx serve --read-only                # Query without refreshing or writing tags
 cx serve                            # Five default tools
 cx serve --tools=context,find       # Expose a smaller set
 cx serve --tools=all                # All 14 tools
@@ -279,11 +310,17 @@ For clients that use an `mcpServers` configuration, add this entry.
 | `cx_trace` | Follow callers, callees or paths between symbols |
 | `cx_safe` | Check the likely impact of an edit |
 
-Start with `cx_context` and pass `{"smart":"fix login failures","max_bytes":2400}`. For a known file, pass `{"target":"src/auth/login.go"}`. Use `since` for history and `offset` for the next page. Set `refresh` to `true` only when you're ready to update the index.
+Start with `cx_context` and pass `{"smart":"fix login failures","max_bytes":2400}`. For a known file, pass `{"target":"src/auth/login.go"}`. Use `since` for history and `offset` for the next page. The managed Codex server adds `cx_diff` and rejects `refresh`. Review edits, then use `cx refresh` in the CLI.
 
 MCP returns compact context by default. For compatibility, `cx call context` selects the same view with `"compact":true`. The byte limit covers the context result itself. The transport adds its own envelope.
 
 ---
+
+## Evaluate Cortex
+
+Run `python scripts/eval-search.py ./cx` with Python 3.10+ and a built binary. It checks 20 queries against a temporary copy of Cortex and eight more against small Python and TypeScript projects. The default target is 90% of expected files in the first three results.
+
+Usage counts are off by default. Set `CX_USAGE=1` for the processes you want to measure and run `cx doctor` with the same setting. The local file `cortex/usage.bin` in the OS user cache contains one event byte per counted operation, up to 1 MiB. It has no queries, paths, timestamps or network reporting. Counts measure activity and cannot distinguish prompted from voluntary use.
 
 ## How It Works
 

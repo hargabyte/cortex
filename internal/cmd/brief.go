@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"fmt"
+	"path/filepath"
 
 	"github.com/anthropics/cx/internal/config"
 	cxcontext "github.com/anthropics/cx/internal/context"
@@ -11,10 +12,13 @@ import (
 )
 
 func runBrief(cmd *cobra.Command, task, target string) error {
+	return queryBrief(cmd, task, target, cxSince)
+}
+func queryBrief(cmd *cobra.Command, task, target, since string) error {
 	if outputFormat != "json" && outputFormat != "jsonl" && outputFormat != "yaml" {
 		return fmt.Errorf("choose yaml or json for compact results")
 	}
-	req := cxcontext.Request{Task: task, Target: target, Budget: contextMaxTokens, Depth: contextDepth, MaxBytes: cxMaxBytes, Offset: cxOffset, Since: cxSince}
+	req := cxcontext.Request{Task: task, Target: target, Budget: contextMaxTokens, Depth: contextDepth, MaxBytes: cxMaxBytes, Offset: cxOffset, Since: since}
 	dir, err := config.FindConfigDir(".")
 	if err != nil {
 		return fmt.Errorf("run cx scan first: %w", err)
@@ -26,7 +30,7 @@ func runBrief(cmd *cobra.Command, task, target string) error {
 	if !exists {
 		return fmt.Errorf("run cx scan first")
 	}
-	db, err := store.Open(dir)
+	db, err := store.OpenExisting(dir)
 	if err != nil {
 		return err
 	}
@@ -43,7 +47,15 @@ func runBrief(cmd *cobra.Command, task, target string) error {
 		return err
 	}
 	data, err := b.Encode(req, outputFormat)
-	if err != nil || quiet {
+	if err != nil {
+		return err
+	}
+	if save, _ := cmd.Flags().GetBool("remember"); save {
+		if err := rememberTask(filepath.Dir(dir), savedTask{Task: task, Target: target, Revision: b.Revision}); err != nil {
+			return err
+		}
+	}
+	if quiet {
 		return err
 	}
 	_, err = cmd.OutOrStdout().Write(data)

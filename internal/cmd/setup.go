@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -21,10 +22,14 @@ If the index is missing, run ` + "`cx scan`" + `. Verify changes with tests.
 ` + endMarker
 
 func init() {
-	cmd := &cobra.Command{Use: "setup", Short: "Preview or install a short Cortex reminder for coding agents", Args: cobra.NoArgs, RunE: runSetup,
+	cmd := &cobra.Command{Use: "setup", Short: "Preview project reminders or global Codex and MCP setup", Args: cobra.NoArgs, RunE: runSetup,
 		Example: "  cx setup\n  cx setup --write\n  cx setup --target both --write\n  cx setup --remove --write"}
 	cmd.Flags().String("target", "agents", "Instruction files to manage (agents, claude, both)")
-	cmd.Flags().Bool("write", false, "Apply the preview in the current directory")
+	cmd.Flags().Bool("write", false, "Apply the preview")
+	cmd.Flags().Bool("global", false, "Configure Codex instructions and restricted stdio MCP across projects")
+	cmd.Flags().String("agent", "codex", "Global integration (codex)")
+	cmd.Flags().Bool("hook", false, "Also include an optional Codex SessionStart hint (requires --global)")
+	cmd.Example += "\n  cx setup --global --agent codex\n  cx setup --global --write\n  cx setup --global --remove --write"
 	cmd.Flags().Bool("remove", false, "Remove only the marked Cortex section")
 	rootCmd.AddCommand(cmd)
 }
@@ -37,15 +42,47 @@ func runSetup(cmd *cobra.Command, args []string) error {
 	if len(names) == 0 {
 		return fmt.Errorf("target must be agents, claude or both")
 	}
+	global, _ := cmd.Flags().GetBool("global")
+	hook, _ := cmd.Flags().GetBool("hook")
+	agent, _ := cmd.Flags().GetString("agent")
+	if agent != "codex" || (!global && (hook || cmd.Flags().Changed("agent"))) || (global && cmd.Flags().Changed("target")) {
+		return errors.New("use --global --agent codex for Codex, or --target for project guides")
+	}
+	guide := agentGuide
+	var configName, block string
+	if global {
+		home, err := codexHome()
+		if err != nil {
+			return err
+		}
+		configName = filepath.Join(home, "config.toml")
+		names = []string{globalInstructions(home), configName}
+		guide = globalGuide
+		exe, err := os.Executable()
+		if err != nil {
+			return err
+		}
+		if !remove {
+			block, err = codexBlock(exe, hook)
+			if err != nil {
+				return err
+			}
+		}
+	}
 	type plan struct {
-		path string
-		data []byte
-		mode os.FileMode
+		path     string
+		data     []byte
+		mode     os.FileMode
+		original []byte
+		existed  bool
 	}
 	var plans []plan
 	for _, name := range names {
 		info, err := os.Lstat(name)
 		mode := os.FileMode(0644)
+		if global {
+			mode = 0600
+		}
 		var original []byte
 		if err == nil {
 			if !info.Mode().IsRegular() {
@@ -59,7 +96,12 @@ func runSetup(cmd *cobra.Command, args []string) error {
 		} else if !os.IsNotExist(err) {
 			return err
 		}
-		updated, err := updateGuide(original, remove)
+		var updated []byte
+		if name == configName {
+			updated, err = updateCodex(original, block, remove)
+		} else {
+			updated, err = updateBlock(original, remove, startMarker, endMarker, guide)
+		}
 		if err != nil {
 			return fmt.Errorf("%s: %w", name, err)
 		}
@@ -67,7 +109,7 @@ func runSetup(cmd *cobra.Command, args []string) error {
 			fmt.Fprintln(cmd.OutOrStdout(), "Unchanged", name)
 			continue
 		}
-		plans = append(plans, plan{name, updated, mode})
+		plans = append(plans, plan{name, updated, mode, original, info != nil})
 	}
 	if !write {
 		for _, p := range plans {
@@ -75,28 +117,62 @@ func runSetup(cmd *cobra.Command, args []string) error {
 		}
 		if len(plans) > 0 {
 			if !remove {
-				fmt.Fprintln(cmd.OutOrStdout(), agentGuide)
+				fmt.Fprintln(cmd.OutOrStdout(), guide)
+				if global {
+					fmt.Fprintln(cmd.OutOrStdout(), block)
+				}
 			}
 			fmt.Fprintln(cmd.OutOrStdout(), "Preview only. Repeat with --write to apply.")
 		}
 		return nil
 	}
-	for _, p := range plans {
-		if err := writeGuide(p.path, p.data, p.mode); err != nil {
+	if global && len(plans) > 0 {
+		if err := os.MkdirAll(filepath.Dir(configName), 0700); err != nil {
 			return err
 		}
+	}
+	apply := func(p plan) error {
+		current, err := os.ReadFile(p.path)
+		if (!p.existed && !os.IsNotExist(err)) || (p.existed && (err != nil || !bytes.Equal(current, p.original))) {
+			return fmt.Errorf("file changed during setup: %s", p.path)
+		}
+		return writeGuide(p.path, p.data, p.mode)
+	}
+	for i, p := range plans {
+		if err := apply(p); err != nil {
+			for _, prev := range plans[:i] {
+				if current, e := os.ReadFile(prev.path); e != nil || !bytes.Equal(current, prev.data) {
+					err = errors.Join(err, fmt.Errorf("cannot roll back changed %s", prev.path))
+					continue
+				}
+				if prev.existed {
+					err = errors.Join(err, writeGuide(prev.path, prev.original, prev.mode))
+				} else {
+					err = errors.Join(err, os.Remove(prev.path))
+				}
+			}
+			return err
+		}
+	}
+	for _, p := range plans {
 		fmt.Fprintln(cmd.OutOrStdout(), "Updated", p.path)
+	}
+	if global && len(plans) > 0 {
+		fmt.Fprintln(cmd.OutOrStdout(), "Start a new Codex session to load changes.")
+		if hook && !remove {
+			fmt.Fprintln(cmd.OutOrStdout(), "Review the SessionStart command in Codex if prompted.")
+		}
 	}
 	return nil
 }
 
-func updateGuide(data []byte, remove bool) ([]byte, error) {
+func updateBlock(data []byte, remove bool, startMarker, endMarker, guide string) ([]byte, error) {
 	text := string(data)
 	nl := "\n"
 	if strings.Contains(text, "\r\n") {
 		nl = "\r\n"
 	}
-	block := strings.ReplaceAll(agentGuide, "\n", nl)
+	block := strings.ReplaceAll(guide, "\n", nl)
 	i, j := strings.Index(text, startMarker), strings.Index(text, endMarker)
 	if i < 0 && j < 0 {
 		if remove {

@@ -353,38 +353,87 @@ func resolveGlobTarget(storeDB *store.Store, pattern string) ([]*store.Entity, e
 
 // FindRelatedTests finds test entities related to a given entity.
 func FindRelatedTests(storeDB *store.Store, e *store.Entity) []*store.Entity {
-	// Look for _test file in same directory
-	dir := path.Dir(e.FilePath)
-	base := filepath.Base(e.FilePath)
-	ext := filepath.Ext(base)
-	nameNoExt := strings.TrimSuffix(base, ext)
-
-	testFile := path.Join(dir, nameNoExt+"_test"+ext)
-
-	testEntities, err := storeDB.QueryEntities(store.EntityFilter{
-		FilePath: testFile,
-		Status:   "active",
-	})
-	if err != nil || len(testEntities) == 0 {
-		// Try broader: any _test file in same directory
-		allInDir, err := storeDB.QueryEntities(store.EntityFilter{
-			FilePath: dir + "/",
-			Status:   "active",
-		})
+	if testPath(e.FilePath) {
+		return nil
+	}
+	dir, base := path.Split(e.FilePath)
+	ext := path.Ext(base)
+	stem := strings.TrimSuffix(base, ext)
+	candidates := []string{stem + "_test" + ext}
+	switch ext {
+	case ".py":
+		candidates = append(candidates, "test_"+base)
+	case ".ts", ".tsx", ".js", ".jsx":
+		candidates = []string{stem + ".test" + ext, stem + ".spec" + ext}
+	case ".java":
+		candidates = []string{stem + "Test.java"}
+	}
+	var matching, other []*store.Entity
+	for _, file := range candidates {
+		entities, err := storeDB.QueryEntities(store.EntityFilter{FilePath: dir + file, Status: "active"})
 		if err != nil {
-			return nil
+			continue
 		}
-		var tests []*store.Entity
-		for _, ent := range allInDir {
-			if strings.Contains(ent.FilePath, "_test") &&
-				strings.Contains(strings.ToLower(ent.Name), strings.ToLower(e.Name)) {
-				tests = append(tests, ent)
+		for _, te := range entities {
+			if te.FilePath != dir+file || !testFunction(te) {
+				continue
+			}
+			if strings.Contains(strings.ToLower(te.Name), strings.ToLower(e.Name)) {
+				matching = append(matching, te)
+			} else {
+				other = append(other, te)
 			}
 		}
-		return tests
 	}
+	if len(matching) > 0 {
+		return matching
+	}
+	return other
+}
 
-	return testEntities
+func testFunction(e *store.Entity) bool {
+	if e == nil || !testPath(e.FilePath) || e.EntityType == "import" {
+		return false
+	}
+	switch path.Ext(e.FilePath) {
+	case ".go":
+		return strings.HasPrefix(e.Name, "Test") || strings.HasPrefix(e.Name, "Fuzz") || strings.HasPrefix(e.Name, "Example")
+	case ".py":
+		return strings.HasPrefix(e.Name, "test_")
+	}
+	return e.EntityType == "function" || e.EntityType == "method" || strings.HasPrefix(e.Name, "test")
+}
+
+// Prefer tests with actual call edges. Fall back to sibling test files when
+// language extraction or dynamic dispatch leaves the call graph incomplete.
+func suggestTests(db *store.Store, g *graph.Graph, e *store.Entity, pending map[string]string) []string {
+	if testPath(e.FilePath) {
+		return nil
+	}
+	var tests []string
+	ids := append([]string(nil), g.Predecessors(e.ID)...)
+	sort.Strings(ids)
+	for _, id := range ids[:min(24, len(ids))] {
+		te, err := db.GetEntity(id)
+		if err == nil && testFunction(te) && pending[te.FilePath] == "" {
+			tests = append(tests, formatLocation(te))
+		}
+		if len(tests) == 3 {
+			break
+		}
+	}
+	if len(tests) == 0 {
+		for _, te := range FindRelatedTests(db, e) {
+			if pending[te.FilePath] == "" {
+				tests = append(tests, formatLocation(te))
+			}
+			if len(tests) == 3 {
+				break
+			}
+		}
+	}
+	sort.Strings(tests)
+	return tests
 }
 
 // estimateTokensForEntity estimates tokens for a single entity at given density.

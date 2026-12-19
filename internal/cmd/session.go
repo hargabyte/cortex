@@ -7,8 +7,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"time"
 
 	"github.com/anthropics/cx/internal/config"
+	"github.com/anthropics/cx/internal/scan"
 	"github.com/anthropics/cx/internal/store"
 	"github.com/spf13/cobra"
 	"gopkg.in/yaml.v3"
@@ -17,6 +19,8 @@ import (
 // Bootstrapping should work without an index, including while a server owns it.
 // Report index presence separately from graph health. Only --full opens Dolt.
 type session struct {
+	Freshness    string         `json:"freshness,omitempty" yaml:"freshness,omitempty"`
+	ChangedFiles int            `json:"changed_files,omitempty" yaml:"changed_files,omitempty"`
 	Version      string         `json:"version" yaml:"version"`
 	Executable   string         `json:"executable" yaml:"executable"`
 	PathConflict string         `json:"path_conflict,omitempty" yaml:"path_conflict,omitempty"`
@@ -70,6 +74,16 @@ func runSessionRecovery(cmd *cobra.Command) error {
 			info.Index = "present"
 			info.Start = `cx "<task>" --budget 1200`
 			info.Next = []string{"cx --for <path>", "cx check <path>", "cx --since <tag>", "cx refresh", "cx call --list"}
+			info.Freshness, info.ChangedFiles = scan.FreshnessHint(root, 70*time.Millisecond)
+			if info.Freshness == "stale" {
+				info.Start = "cx check --all"
+				info.Next = []string{"cx refresh", `cx "<task>"`, "cx --for <path>"}
+			}
+			if name, err := bookmarkPath(root); err == nil {
+				if st, e := os.Lstat(name); e == nil && st.Mode().IsRegular() {
+					info.Next = append([]string{"cx --resume"}, info.Next...)
+				}
+			}
 			if contextFull {
 				if err := info.details(cxDir); err != nil {
 					return err
