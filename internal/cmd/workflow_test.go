@@ -248,10 +248,10 @@ func TestTaskAndNextActions(t *testing.T) {
 	}
 	out := p.cx("fix login", "--budget", "1200", "--format=json")
 	var task struct {
-		Next        []json.RawMessage `json:"next"`
-		EntryPoints map[string]any    `json:"entry_points"`
+		Next    []json.RawMessage       `json:"next"`
+		Matches []struct{ Name string } `json:"matches"`
 	}
-	if err := json.Unmarshal([]byte(out), &task); err != nil || task.EntryPoints["Login"] == nil || len(task.Next) != 3 {
+	if err := json.Unmarshal([]byte(out), &task); err != nil || len(task.Matches) == 0 || task.Matches[0].Name != "Login" || len(task.Next) != 3 {
 		t.Fatal(out)
 	}
 	var input strings.Builder
@@ -382,7 +382,7 @@ func TestLiveMCPRefresh(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cmd := exec.CommandContext(ctx, exe, "-test.run=^TestCXProcess$", "--", "serve", "--tools=find")
+	cmd := exec.CommandContext(ctx, exe, "-test.run=^TestCXProcess$", "--", "serve", "--tools=find,context")
 	cmd.Dir = p.dir
 	cmd.Env = append(os.Environ(), "CX_TEST_PROCESS=1", "CX_DAEMON_CHILD=1")
 	cmd.Stderr = os.Stderr
@@ -429,7 +429,10 @@ func TestLiveMCPRefresh(t *testing.T) {
 		t.Fatal(out)
 	}
 	p.write("a.go", "package sample\nfunc AfterLogin() bool { return Login() }\n")
-	p.cx("scan", "--incremental")
+	send(`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"cx_context","arguments":{"smart":"fix login","refresh":true}}}`)
+	if out := recv(); !strings.Contains(out, "freshness") || strings.Contains(out, "cx_show") {
+		t.Fatal(out)
+	}
 	send(`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"cx_find","arguments":{"pattern":"login"}}}`)
 	if out := recv(); !strings.Contains(out, "AfterLogin") || strings.Contains(out, "BeforeLogin") {
 		t.Fatal(out)

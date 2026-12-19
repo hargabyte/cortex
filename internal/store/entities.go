@@ -139,6 +139,17 @@ func (s *Store) GetEntity(id string) (*Entity, error) {
 
 // QueryEntities returns entities matching the filter.
 func (s *Store) QueryEntities(filter EntityFilter) ([]*Entity, error) {
+	// Avoid a contains scan when the indexed spelling fills this page.
+	if filter.Name != "" && filter.Limit > 0 && filter.Offset == 0 {
+		matches, err := s.queryEntities(filter, true)
+		if err != nil || len(matches) == filter.Limit {
+			return matches, err
+		}
+	}
+	return s.queryEntities(filter, false)
+}
+
+func (s *Store) queryEntities(filter EntityFilter, exact bool) ([]*Entity, error) {
 	query := `
 		SELECT id, name, entity_type, kind, file_path, line_start, line_end,
 			signature, sig_hash, body_hash, receiver, visibility, fields, language, status,
@@ -162,7 +173,10 @@ func (s *Store) QueryEntities(filter EntityFilter) ([]*Entity, error) {
 		query += " AND file_path LIKE ?"
 		args = append(args, "%"+filter.FilePathSuffix)
 	}
-	if filter.Name != "" {
+	if exact {
+		query += " AND name = ?"
+		args = append(args, filter.Name)
+	} else if filter.Name != "" {
 		query += " AND LOWER(name) LIKE LOWER(?)"
 		args = append(args, "%"+filter.Name+"%")
 	}
@@ -171,10 +185,10 @@ func (s *Store) QueryEntities(filter EntityFilter) ([]*Entity, error) {
 		args = append(args, filter.Language)
 	}
 
-	if filter.Name != "" {
+	if filter.Name != "" && !exact {
 		// Rank before LIMIT so an exact match cannot fall off the first page.
-		query += " ORDER BY CASE WHEN LOWER(name) = LOWER(?) THEN 0 ELSE 1 END, file_path, line_start, id"
-		args = append(args, filter.Name)
+		query += " ORDER BY CASE WHEN name = ? THEN 0 WHEN LOWER(name) = LOWER(?) THEN 1 ELSE 2 END, file_path, line_start, id"
+		args = append(args, filter.Name, filter.Name)
 	} else {
 		query += " ORDER BY file_path, line_start, id"
 	}

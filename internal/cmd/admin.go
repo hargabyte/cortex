@@ -23,8 +23,8 @@ Subcommands:
   blame       Entity commit history
   diff        Show entity changes between commits
   history     Show Dolt commit history
-  stale       Find unchanged entities
-  catchup     Show changes since a ref
+  stale       Check index freshness
+  catchup     Refresh project and summarize changes
   branch      List/manage branches
   reset       Reset database
   rollback    Rollback to previous state
@@ -127,7 +127,7 @@ var adminStaleCmd = &cobra.Command{
 }
 
 var adminCatchupCmd = &cobra.Command{
-	Use: "catchup", Short: "Show changes since a ref",
+	Use: "catchup", Short: "Refresh project and summarize changes",
 	RunE: runCatchup,
 }
 

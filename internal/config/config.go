@@ -148,6 +148,19 @@ func FindConfigDir(startDir string) (string, error) {
 	}
 }
 
+// IndexRoot respects an existing project index, including a nested one
+// inside a monorepo. Otherwise choose the root for an initial scan.
+func IndexRoot(start string) (string, error) {
+	dir, err := FindConfigDir(start)
+	if err == nil {
+		return filepath.Dir(dir), nil
+	}
+	if !errors.Is(err, ErrConfigNotFound) {
+		return "", err
+	}
+	return ProjectRoot(start)
+}
+
 // ProjectRoot chooses where to put a new index. For a subtree outside Git
 // keep the command's working directory when it contains the scan target.
 func ProjectRoot(start string) (string, error) {

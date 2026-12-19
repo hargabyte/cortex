@@ -24,15 +24,8 @@ exposes code graph tools through the Model Context Protocol (MCP), allowing
 AI assistants to query your codebase structure, analyze impact, and get
 smart context without spawning separate CLI processes.
 
-Available Tools:
-  cx_context   Smart context assembly for task-focused context
-  cx_safe      Pre-flight safety check before modifying code
-  cx_find      Search for entities by name pattern
-  cx_show      Show detailed information about an entity
-  cx_map       Project skeleton overview
-  cx_diff      Show changes since last scan
-  cx_impact    Analyze blast radius of changes
-  cx_gaps      Find coverage gaps in critical code
+Start with cx_context. The default tools also include cx_find, cx_show,
+cx_safe and cx_trace. Use --tools=all for the full collection.
 
 Examples:
   cx serve                        # Start MCP server with default tools
@@ -57,7 +50,7 @@ func init() {
 	adminCmd.AddCommand(adminServe)
 	for _, serveCmd := range []*cobra.Command{serveCmd, adminServe} {
 
-		serveCmd.Flags().StringVar(&serveTools, "tools", "", "Comma-separated list of tools to expose (default: all)")
+		serveCmd.Flags().StringVar(&serveTools, "tools", "", "Comma-separated list of tools to expose, or all for the complete set")
 		serveCmd.Flags().BoolVar(&serveListTools, "list-tools", false, "Show available tools and exit")
 	}
 }
@@ -73,7 +66,9 @@ func runServe(cmd *cobra.Command, args []string) error {
 
 	// Parse tools list
 	var tools []string
-	if serveTools != "" {
+	if serveTools == "all" {
+		tools = mcp.AllTools
+	} else if serveTools != "" {
 		for _, t := range strings.Split(serveTools, ",") {
 			t = strings.TrimSpace(t)
 			if t == "" {
@@ -98,9 +93,8 @@ func runServe(cmd *cobra.Command, args []string) error {
 		}
 	}
 
-	// If no tools specified, use all tools
 	if len(tools) == 0 {
-		tools = mcp.AllTools
+		tools = mcp.DefaultTools
 	}
 
 	// Create MCP server

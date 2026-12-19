@@ -1,4 +1,4 @@
-package cmd
+package scan
 
 import (
 	"os"
@@ -36,16 +36,8 @@ func TestScanFilePass1_IncrementalFlagControlsSkipping(t *testing.T) {
 	}
 	defer p.Close()
 
-	origIncremental, origForce := scanIncremental, scanForce
-	defer func() {
-		scanIncremental, scanForce = origIncremental, origForce
-	}()
-
 	stats := &scanStats{}
-
-	scanIncremental = false
-	scanForce = false
-	fullResult := scanFilePass1(filePath, tmpDir, p, st, stats)
+	fullResult := scanFilePass1(filePath, tmpDir, p, nil, stats)
 	if fullResult == nil {
 		t.Fatal("expected non-nil result in full scan mode")
 	}
@@ -57,9 +49,12 @@ func TestScanFilePass1_IncrementalFlagControlsSkipping(t *testing.T) {
 	}
 	fullResult.parseResult.Close()
 
-	scanIncremental = true
-	scanForce = false
-	incrementalResult := scanFilePass1(filePath, tmpDir, p, st, stats)
+	entries, err := st.GetAllFileEntries()
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("file index %v: %v", entries, err)
+	}
+	hashes := map[string]string{entries[0].FilePath: entries[0].ScanHash}
+	incrementalResult := scanFilePass1(filePath, tmpDir, p, hashes, stats)
 	if incrementalResult == nil {
 		t.Fatal("expected non-nil marker result in incremental mode")
 	}

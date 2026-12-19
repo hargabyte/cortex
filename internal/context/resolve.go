@@ -1,6 +1,7 @@
 package context
 
 import (
+	"errors"
 	"fmt"
 	"regexp"
 	"sort"
@@ -8,6 +9,8 @@ import (
 
 	"github.com/anthropics/cx/internal/store"
 )
+
+var ErrNoSymbol = errors.New("entity not found")
 
 var typeIDPattern = regexp.MustCompile(`^[a-z]+-[a-z]+-[a-f0-9]+-`)
 
@@ -137,7 +140,7 @@ func ResolveEntityByNameWithFilter(query string, storeDB *store.Store, typeFilte
 		if fileHint != "" {
 			return nil, fmt.Errorf("entity not found: %q with file hint %q", query, fileHint)
 		}
-		return nil, fmt.Errorf("entity not found: %q", query)
+		return nil, fmt.Errorf("%w: %q", ErrNoSymbol, query)
 	}
 
 	if len(matches) == 1 {

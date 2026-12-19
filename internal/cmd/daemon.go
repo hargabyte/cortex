@@ -16,6 +16,7 @@ import (
 	"github.com/anthropics/cx/internal/config"
 	"github.com/anthropics/cx/internal/daemon"
 	"github.com/anthropics/cx/internal/mcp"
+	"github.com/anthropics/cx/internal/scan"
 	"github.com/spf13/cobra"
 	"gopkg.in/yaml.v3"
 )
@@ -589,7 +590,7 @@ func stopMCPServer() error {
 // Uses polling-based approach to detect changes without external dependencies.
 func watchForChanges(ctx context.Context) error {
 	// Get project root
-	projectRoot, err := os.Getwd()
+	projectRoot, err := config.IndexRoot(".")
 	if err != nil {
 		return fmt.Errorf("get working directory: %w", err)
 	}
@@ -648,7 +649,7 @@ func watchForChanges(ctx context.Context) error {
 		fmt.Fprintf(os.Stderr, "cx daemon mcp: file changes detected, rescanning...\n")
 
 		// Run cx scan
-		if err := triggerScanCommand(); err != nil {
+		if _, err := scan.Run(projectRoot, scan.Options{Incremental: true}); err != nil {
 			fmt.Fprintf(os.Stderr, "cx daemon mcp: rescan failed: %v\n", err)
 		} else {
 			fmt.Fprintf(os.Stderr, "cx daemon mcp: rescan complete\n")
@@ -732,10 +733,4 @@ func isWatchableSourceFile(path string) bool {
 	default:
 		return false
 	}
-}
-
-// triggerScanCommand triggers a cx scan command.
-func triggerScanCommand() error {
-	// Use the scan command from this package
-	return runScan(scanCmd, []string{})
 }

@@ -1,6 +1,7 @@
 package context
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path"
@@ -15,6 +16,8 @@ import (
 	"github.com/anthropics/cx/internal/store"
 )
 
+var ErrNoTarget = errors.New("no entities found for target")
+
 // ForTarget assembles the same budgeted neighborhood for CLI, pipe and MCP.
 func ForTarget(storeDB *store.Store, g *graph.Graph, target string, budget int, density output.Density, withCoverage bool) (*output.ContextOutput, error) {
 	if budget <= 0 {
@@ -26,7 +29,7 @@ func ForTarget(storeDB *store.Store, g *graph.Graph, target string, budget int, 
 		return nil, err
 	}
 	if len(rootEntities) == 0 {
-		return nil, fmt.Errorf("no entities found for target: %s", target)
+		return nil, fmt.Errorf("%w: %s", ErrNoTarget, target)
 	}
 
 	// Detect if this is a broad target (directory/glob with many entities)
@@ -311,7 +314,7 @@ func ResolveForTarget(storeDB *store.Store, target string) ([]*store.Entity, err
 
 	if len(entities) == 0 && !isDir {
 		if parser.LanguageFromExtension(filepath.Ext(target)) != "" {
-			return nil, fmt.Errorf("no entities found for target: %s", target)
+			return nil, fmt.Errorf("%w: %s", ErrNoTarget, target)
 		}
 		e, err := ResolveEntityByName(target, storeDB, "")
 		if err != nil {

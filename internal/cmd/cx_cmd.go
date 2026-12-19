@@ -12,14 +12,21 @@ import (
 
 // cx (bare) flags — registered on rootCmd in registerCxFlags()
 var (
-	cxMap   bool
-	cxTrace string // --trace <entity>
-	cxBlame string // --blame <entity>
+	cxUI                 bool
+	cxSince              string
+	cxMaxBytes, cxOffset int
+	cxMap                bool
+	cxTrace              string // --trace <entity>
+	cxBlame              string // --blame <entity>
 )
 
 // registerCxFlags adds the bare-cx dispatcher flags to rootCmd.
 // Called from root.go init() — safe because it only touches rootCmd flags.
 func registerCxFlags() {
+	rootCmd.Flags().BoolVar(&cxUI, "ui", false, "Open the guided prompt (also accepts piped input)")
+	rootCmd.Flags().StringVar(&cxSince, "since", "", "Compare with a scan revision or tag")
+	rootCmd.Flags().IntVar(&cxMaxBytes, "max-bytes", 0, "Cap the complete task or file result in bytes")
+	rootCmd.Flags().IntVar(&cxOffset, "offset", 0, "Continue from next_offset")
 	rootCmd.Flags().BoolVar(&cxMap, "map", false, "Show project skeleton (same as: cx map)")
 	rootCmd.Flags().StringVar(&cxTrace, "trace", "", "Trace call chains for entity (same as: cx trace)")
 	rootCmd.Flags().StringVar(&cxBlame, "blame", "", "Show entity commit history (same as: cx blame)")
@@ -42,12 +49,15 @@ func registerCxFlags() {
 // hideOldCommands marks legacy commands as hidden from help output.
 // Called via cobra.OnInitialize (runs after all init()s, before command execution).
 func hideOldCommands() {
+	for _, flag := range []string{"map", "trace", "blame", "smart", "staged", "hops", "with-coverage", "commit-range"} {
+		_ = rootCmd.Flags().MarkHidden(flag)
+	}
 	hiddenCmds := []*cobra.Command{
-		blameCmd, branchCmd, catchupCmd, contextCmd, coverageCmd,
+		blameCmd, branchCmd, contextCmd, coverageCmd,
 		daemonControlCmd, dbCmd, deadCmd, diffCmd, doctorCmd,
 		guardCmd, guideCmd, helpAgentsCmd, historyCmd, impactCmd,
 		linkCmd, mapCmd, reportCmd, renderCmd, resetCmd, rollbackCmd,
-		safeCmd, serveCmd, showCmd, sqlCmd, staleCmd, tagCmd,
+		safeCmd, showCmd, sqlCmd, staleCmd, tagCmd,
 		testCmd, traceCmd,
 	}
 	for _, cmd := range hiddenCmds {
@@ -57,6 +67,9 @@ func hideOldCommands() {
 
 // runCx is the root command's RunE. It auto-detects what to do based on flags and args.
 func runCx(cmd *cobra.Command, args []string) error {
+	if cxUI || (len(args) == 0 && cmd.Flags().NFlag() == 0 && terminal(cmd)) {
+		return runUI(cmd)
+	}
 	if forAgents {
 		return runSessionRecovery(cmd)
 	}
@@ -73,6 +86,16 @@ func runCx(cmd *cobra.Command, args []string) error {
 		return runBlame(blameCmd, []string{cxBlame})
 	}
 
+	if contextFull && len(args) > 0 && contextFor == "" && contextSmart == "" {
+		return runSmartContext(cmd, strings.Join(args, " "))
+	}
+	if cxSince != "" || ((contextFor != "" || contextSmart != "") && !contextFull && !contextWithCoverage && outputFormat != "cgf") {
+		task := contextSmart
+		if len(args) > 0 {
+			task = strings.Join(args, " ")
+		}
+		return runBrief(cmd, task, contextFor)
+	}
 	// Context-mode flags (--smart, --diff, --staged) — delegate to context
 	if contextSmart != "" || contextDiff || contextStaged || contextCommitRange != "" || contextFor != "" || contextFull {
 		return runContext(contextCmd, args)
@@ -90,7 +113,10 @@ func runCx(cmd *cobra.Command, args []string) error {
 	// filenames containing spaces and the existing single-symbol shorthand.
 	if len(args) > 1 || len(strings.Fields(target)) > 1 {
 		if _, err := os.Stat(target); len(args) > 1 || os.IsNotExist(err) {
-			return runSmartContext(cmd, strings.Join(args, " "))
+			if outputFormat == "cgf" {
+				return runSmartContext(cmd, strings.Join(args, " "))
+			}
+			return runBrief(cmd, strings.Join(args, " "), "")
 		}
 	}
 	// File path → safety check

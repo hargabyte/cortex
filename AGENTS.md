@@ -5,9 +5,9 @@ This project uses **bd** (beads) for issue tracking. Run `bd onboard` to get sta
 <!-- cortex:start -->
 ## Cortex
 
-Start code exploration with `cx --smart "<task>" --budget 1200`. Follow the returned next actions.
-For a known file use `cx --for <path>`. Check impact with `cx check <path>` before editing.
-Run `cx` after context loss. If the index is missing, run `cx scan`. Verify changes with tests.
+Start or resume with `cx`. Follow its menu or ask `cx "<task>"` for locations and next actions.
+Use `cx check <path>` before editing. Review unscanned edits before `cx refresh` updates the baseline.
+If the index is missing, run `cx scan`. Verify changes with tests.
 <!-- cortex:end -->
 
 Build with `go build -tags=gms_pure_go -o cx ./cmd/cx`. Use the same tag with `go test` and `go vet`.

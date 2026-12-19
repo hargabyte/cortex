@@ -2,12 +2,13 @@ package cmd
 
 import (
 	"fmt"
-	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/anthropics/cx/internal/config"
+	"github.com/anthropics/cx/internal/diff"
 	"github.com/anthropics/cx/internal/output"
 	"github.com/anthropics/cx/internal/store"
 	"github.com/spf13/cobra"
@@ -87,7 +88,7 @@ func runStale(cmd *cobra.Command, args []string) error {
 	// Find .cx directory
 	cxDir, err := config.FindConfigDir(".")
 	if err != nil {
-		return fmt.Errorf("cx not initialized: run 'cx init && cx scan' first")
+		return fmt.Errorf("cx not initialized: run 'cx scan' first")
 	}
 
 	// Open store
@@ -147,7 +148,7 @@ func runStale(cmd *cobra.Command, args []string) error {
 		staleOut.GitStatus = &GitStatus{
 			ScanCommit:  meta.GitCommit,
 			CurrentHead: currentHead,
-			HeadChanged: meta.GitCommit != "" && currentHead != meta.GitCommit,
+			HeadChanged: meta.GitCommit != "" && !strings.HasPrefix(currentHead, meta.GitCommit),
 		}
 
 		if staleOut.GitStatus.HeadChanged {
@@ -164,7 +165,14 @@ func runStale(cmd *cobra.Command, args []string) error {
 	}
 
 	// Check 3: Files modified since scan
-	modifiedFiles := getFilesModifiedSince(storeDB, meta.ScanTime)
+	changes, _, err := diff.CompareScan(filepath.Dir(cxDir), storeDB, "", nil, false)
+	if err != nil {
+		return err
+	}
+	modifiedFiles := make([]string, 0, len(changes))
+	for _, c := range changes {
+		modifiedFiles = append(modifiedFiles, c.Path)
+	}
 	staleOut.FilesChanged = &FilesChanged{
 		Count: len(modifiedFiles),
 	}
@@ -222,29 +230,6 @@ func countCommitsBetween(from, to string) int {
 	return count
 }
 
-// getFilesModifiedSince returns files that have been modified since the given time
-func getFilesModifiedSince(storeDB *store.Store, since time.Time) []string {
-	files, err := storeDB.GetAllFileEntries()
-	if err != nil {
-		return nil
-	}
-
-	var modified []string
-	for _, f := range files {
-		info, err := os.Stat(f.FilePath)
-		if err != nil {
-			continue // File might be deleted
-		}
-
-		if info.ModTime().After(since) {
-			modified = append(modified, f.FilePath)
-		}
-	}
-
-	return modified
-}
-
-// formatDurationAgo formats a duration as a human-readable "ago" string
 func formatDurationAgo(d time.Duration) string {
 	if d < time.Minute {
 		return fmt.Sprintf("%ds", int(d.Seconds()))

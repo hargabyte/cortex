@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 
 	"github.com/anthropics/cx/internal/config"
@@ -16,13 +17,16 @@ import (
 // Bootstrapping should work without an index, including while a server owns it.
 // Report index presence separately from graph health. Only --full opens Dolt.
 type session struct {
-	Version   string         `json:"version" yaml:"version"`
-	Root      string         `json:"root" yaml:"root"`
-	Index     string         `json:"index" yaml:"index"`
-	Start     string         `json:"start" yaml:"start"`
-	Next      []string       `json:"next" yaml:"next"`
-	Graph     map[string]int `json:"graph,omitempty" yaml:"graph,omitempty"`
-	Keystones []string       `json:"keystones,omitempty" yaml:"keystones,omitempty"`
+	Version      string         `json:"version" yaml:"version"`
+	Executable   string         `json:"executable" yaml:"executable"`
+	PathConflict string         `json:"path_conflict,omitempty" yaml:"path_conflict,omitempty"`
+	UI           string         `json:"ui" yaml:"ui"`
+	Root         string         `json:"root" yaml:"root"`
+	Index        string         `json:"index" yaml:"index"`
+	Start        string         `json:"start" yaml:"start"`
+	Next         []string       `json:"next" yaml:"next"`
+	Graph        map[string]int `json:"graph,omitempty" yaml:"graph,omitempty"`
+	Keystones    []string       `json:"keystones,omitempty" yaml:"keystones,omitempty"`
 }
 
 func runSessionRecovery(cmd *cobra.Command) error {
@@ -48,6 +52,15 @@ func runSessionRecovery(cmd *cobra.Command) error {
 		}
 	}
 	info := session{Version: Version, Root: root, Index: "missing", Start: "cx scan", Next: []string{`cx "<task>"`, "cx setup"}}
+	info.Executable, _ = os.Executable()
+	info.UI = "cx --ui"
+	if path, err := exec.LookPath("cx"); err == nil {
+		a, ea := os.Stat(info.Executable)
+		b, eb := os.Stat(path)
+		if ea == nil && eb == nil && !os.SameFile(a, b) {
+			info.PathConflict = path
+		}
+	}
 	if cxDir != "" {
 		exists, err := store.HasIndex(cxDir)
 		if err != nil {
@@ -56,7 +69,7 @@ func runSessionRecovery(cmd *cobra.Command) error {
 		if exists {
 			info.Index = "present"
 			info.Start = `cx "<task>" --budget 1200`
-			info.Next = []string{"cx --for <path>", "cx check <path>", "cx --diff", "cx call --list"}
+			info.Next = []string{"cx --for <path>", "cx check <path>", "cx --since <tag>", "cx refresh", "cx call --list"}
 			if contextFull {
 				if err := info.details(cxDir); err != nil {
 					return err

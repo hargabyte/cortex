@@ -38,25 +38,27 @@ func HasIndex(cxDir string) (bool, error) {
 // Open opens or creates the store database at the specified .cx directory.
 // It auto-creates the directory if it doesn't exist and initializes the schema
 // if the database is new. The Dolt database is stored in .cx/cortex/.
-func Open(cxDir string) (*Store, error) {
-	// Create .cx directory if it doesn't exist
-	if err := os.MkdirAll(cxDir, 0755); err != nil {
-		return nil, fmt.Errorf("create .cx directory: %w", err)
-	}
+func Open(cxDir string) (*Store, error) { return openStore(cxDir, true) }
 
-	// Dolt repo lives in .cx/cortex/
+// OpenExisting avoids CREATE statements in read-only discovery paths.
+// Schema installation and upgrades remain the responsibility of scans.
+func OpenExisting(cxDir string) (*Store, error) { return openStore(cxDir, false) }
+
+func openStore(cxDir string, initialize bool) (*Store, error) {
 	dbPath := filepath.Join(cxDir, "cortex")
-
-	// Create the Dolt repo directory if needed
-	if err := os.MkdirAll(dbPath, 0755); err != nil {
-		return nil, fmt.Errorf("create dolt directory: %w", err)
+	if initialize {
+		if err := os.MkdirAll(dbPath, 0755); err != nil {
+			return nil, fmt.Errorf("create dolt directory: %w", err)
+		}
 	}
-
 	exists, err := HasIndex(cxDir)
 	if err != nil {
 		return nil, err
 	}
 	database := "cortex"
+	if !exists && !initialize {
+		return nil, fmt.Errorf("missing index: run cx scan")
+	}
 	if !exists {
 		initDB, err := connect(dbPath, "")
 		if err != nil {
@@ -86,6 +88,9 @@ func Open(cxDir string) (*Store, error) {
 
 	store := &Store{db: db, dbPath: dbPath}
 
+	if !initialize {
+		return store, nil
+	}
 	// Initialize schema
 	if err := store.initSchema(); err != nil {
 		db.Close()

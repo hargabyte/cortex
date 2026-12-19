@@ -466,46 +466,14 @@ func extractEntityMentions(desc string) []string {
 
 // findEntryPoints discovers relevant entry points using search.
 func (sc *SmartContext) findEntryPoints(intent *Intent) ([]*EntryPoint, error) {
-	var entryPoints []*EntryPoint
+	entryPoints, err := sc.symbolSeeds(intent)
+	if err != nil {
+		return nil, err
+	}
 	seenIDs := make(map[string]bool)
-
-	// Full-text relevance can be zero for a term present in every document
-	// (especially in a small project). Seed exact symbols before word search.
-	terms := append([]string{}, intent.EntityMentions...)
-	if len(intent.Keywords) <= 4 {
-		terms = append(terms, intent.Keywords...)
+	for _, ep := range entryPoints {
+		seenIDs[ep.ID] = true
 	}
-	phrase := ""
-	if len(intent.Keywords) >= 2 {
-		phrase = strings.Join(intent.Keywords, "")
-	}
-	matchesPhrase := func(name string) bool {
-		return phrase != "" && strings.Contains(strings.ReplaceAll(strings.ToLower(name), "_", ""), phrase)
-	}
-	queried := map[string]bool{}
-	for _, term := range terms[:min(6, len(terms))] {
-		key := strings.ToLower(term)
-		if queried[key] {
-			continue
-		}
-		queried[key] = true
-		matches, err := sc.store.QueryEntities(store.EntityFilter{Name: term, Status: "active", Limit: 100})
-		if err != nil {
-			return nil, err
-		}
-		for _, e := range matches {
-			if seenIDs[e.ID] || e.EntityType == "import" || (!strings.EqualFold(e.Name, term) && !matchesPhrase(e.Name)) {
-				continue
-			}
-			seenIDs[e.ID] = true
-			entryPoints = append(entryPoints, &EntryPoint{
-				Entity: e, ID: e.ID, Name: e.Name, Type: e.EntityType,
-				Location: formatLocation(e), Relevance: 2,
-				Reason: "Exact symbol match: " + term, Source: SourceExplicitMention,
-			})
-		}
-	}
-
 	// First, search for explicitly mentioned entities
 	for _, mention := range intent.EntityMentions {
 		results, err := sc.store.SearchEntities(store.SearchOptions{
@@ -618,17 +586,6 @@ func (sc *SmartContext) findEntryPoints(intent *Intent) ([]*EntryPoint, error) {
 		}
 	}
 
-	// A whole phrase in a symbol (e.g. "session recovery" in
-	// runSessionRecovery) outranks matches on just one common word.
-	if phrase != "" {
-		for _, ep := range entryPoints {
-			if matchesPhrase(ep.Name) {
-				ep.Source = SourceExplicitMention
-				ep.Relevance = 3
-				ep.Reason = "Symbol matches: " + strings.Join(intent.Keywords, " ")
-			}
-		}
-	}
 	// Sort by relevance
 	sort.SliceStable(entryPoints, func(i, j int) bool {
 		if (entryPoints[i].Source == SourceExplicitMention) != (entryPoints[j].Source == SourceExplicitMention) {
@@ -921,7 +878,7 @@ func (sc *SmartContext) traceFlow(entryPoints []*EntryPoint, intent *Intent) ([]
 		}
 
 		// Skip test files and mock entities
-		if shouldExclude(entity) {
+		if shouldExclude(entity) && intent.ActionVerb != "test" && intent.ActionVerb != "fix" {
 			excluded = append(excluded, &ExcludedEntity{
 				Name:   entity.Name,
 				Reason: "Test/mock code",
@@ -1033,10 +990,13 @@ func (sc *SmartContext) traceFlow(entryPoints []*EntryPoint, intent *Intent) ([]
 	}
 
 	// Sort relevant entities: entry points first, then by relevance
-	sort.Slice(relevant, func(i, j int) bool {
+	sort.SliceStable(relevant, func(i, j int) bool {
 		// Entry points (hop 0) first
 		if relevant[i].Hop != relevant[j].Hop {
 			return relevant[i].Hop < relevant[j].Hop
+		}
+		if relevant[i].Hop == 0 {
+			return false
 		}
 		// Then by keystone status
 		if relevant[i].IsKeystone != relevant[j].IsKeystone {

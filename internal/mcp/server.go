@@ -20,6 +20,7 @@ import (
 	"github.com/anthropics/cx/internal/graph"
 	"github.com/anthropics/cx/internal/guard"
 	"github.com/anthropics/cx/internal/output"
+	"github.com/anthropics/cx/internal/scan"
 	"github.com/anthropics/cx/internal/store"
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
@@ -46,31 +47,23 @@ type Server struct {
 
 // Config holds server configuration
 type Config struct {
-	Tools   []string      // Which tools to expose (empty = all)
+	Tools   []string      // Which tools to expose (empty = DefaultTools)
 	Timeout time.Duration // Inactivity timeout (0 = no timeout)
 }
 
 // DefaultTools is the default set of tools to expose
-var DefaultTools = []string{"cx_context", "cx_safe", "cx_show", "cx_find", "cx_map", "cx_trace", "cx_tag", "cx_guard"}
+var DefaultTools = []string{"cx_context", "cx_find", "cx_show", "cx_trace", "cx_safe"}
 
 // AllTools lists all available tools
 var AllTools = []string{"cx_context", "cx_safe", "cx_find", "cx_show", "cx_map", "cx_diff", "cx_impact", "cx_gaps", "cx_blame", "cx_tag", "cx_trace", "cx_dead", "cx_test", "cx_guard"}
 
 // New creates a new MCP server for cx
 func New(cfg Config) (*Server, error) {
-	// Find .cx directory
-	cxDir, err := config.FindConfigDir(".")
-	if err != nil {
-		return nil, fmt.Errorf("cx not initialized: run 'cx scan' first")
-	}
-	exists, err := store.HasIndex(cxDir)
+	projectRoot, err := config.IndexRoot(".")
 	if err != nil {
 		return nil, err
 	}
-	if !exists {
-		return nil, fmt.Errorf("no index found: run 'cx scan' first")
-	}
-	projectRoot := filepath.Dir(cxDir)
+	cxDir := filepath.Join(projectRoot, config.ConfigDirName)
 
 	s := &Server{
 		cxDir:        cxDir,
@@ -111,39 +104,55 @@ func (s *Server) withIndex(next server.ToolHandlerFunc) server.ToolHandlerFunc {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		if err := s.openIndex(); err != nil {
+		defer s.closeIndex()
+		if err := s.openIndex(req.Params.Name, req.GetArguments()); err != nil {
 			return mcp.NewToolResultError(err.Error()), nil
 		}
-		defer s.closeIndex()
 		return next(ctx, req)
 	}
 }
 
-func (s *Server) openIndex() error {
-	if s.store != nil {
-		return nil
+func (s *Server) openIndex(name string, args map[string]any) error {
+	if s.store == nil {
+		exists, err := store.HasIndex(s.cxDir)
+		if err != nil {
+			return err
+		}
+		if !exists {
+			if name == "cx_context" && (args["refresh"] == true || len(args) == 0) {
+				return nil
+			}
+			return fmt.Errorf("no index found: run 'cx scan' first")
+		}
+		open := store.Open
+		if name == "cx_find" || name == "cx_show" || name == "cx_diff" {
+			open = store.OpenExisting
+		}
+		db, err := open(s.cxDir)
+		if err != nil {
+			return fmt.Errorf("open index: %w", err)
+		}
+		s.store = db
 	}
-	exists, err := store.HasIndex(s.cxDir)
-	if err != nil {
-		return err
+	switch name {
+	case "cx_impact", "cx_safe", "cx_trace", "cx_dead", "cx_test", "cx_guard":
+		return s.loadGraph()
 	}
-	if !exists {
-		return fmt.Errorf("no index found: run 'cx scan' first")
-	}
-	db, err := store.Open(s.cxDir)
-	if err != nil {
-		return fmt.Errorf("open index: %w", err)
-	}
-	g, err := graph.BuildFromStore(db)
-	if err != nil {
-		db.Close()
-		return fmt.Errorf("build graph: %w", err)
-	}
-	s.store, s.graph = db, g
 	return nil
 }
 
-// registerTool registers a single tool with the MCP server
+func (s *Server) loadGraph() error {
+	if s.graph != nil {
+		return nil
+	}
+	g, err := graph.BuildFromStore(s.store)
+	if err != nil {
+		return fmt.Errorf("build graph: %w", err)
+	}
+	s.graph = g
+	return nil
+}
+
 func (s *Server) registerTool(name string) error {
 	switch name {
 	case "cx_diff":
@@ -279,8 +288,13 @@ var toolSchemaRegistry = map[string]ToolSchema{
 	},
 	"cx_context": {
 		Name:        "cx_context",
-		Description: "Assemble task-relevant context within a token budget. Use for smart context gathering.",
+		Description: "Start here. Give smart a task or target a file. Read matches, freshness and next actions. Use since to resume.",
 		Parameters: []ParameterSchema{
+			{Name: "compact", Type: "boolean", Description: "Return ranked locations, freshness and next actions (default true for MCP)"},
+			{Name: "max_bytes", Type: "number", Description: "Maximum UTF-8 bytes in the context result"},
+			{Name: "offset", Type: "number", Description: "Use next_offset with the same query to continue"},
+			{Name: "since", Type: "string", Description: "Compare committed scans from this Dolt revision or tag"},
+			{Name: "refresh", Type: "boolean", Description: "Explicitly update the project index before reading. Changes the scan baseline. Default false"},
 			{Name: "smart", Type: "string", Description: "Natural language task description for intent-aware context"},
 			{Name: "target", Type: "string", Description: "Entity ID, symbol, file path, directory or glob for direct context"},
 			{Name: "budget", Type: "number", Description: "Token budget (default: 4000)"},
@@ -433,7 +447,7 @@ func (s *Server) CallTool(name string, args map[string]interface{}) (string, err
 	// Direct calls, including cx call --pipe, share one snapshot for the batch.
 	s.requestMu.Lock()
 	defer s.requestMu.Unlock()
-	if err := s.openIndex(); err != nil {
+	if err := s.openIndex(name, args); err != nil {
 		return "", err
 	}
 
@@ -459,18 +473,7 @@ func (s *Server) CallTool(name string, args map[string]interface{}) (string, err
 		return s.executeImpact(target, depth, threshold)
 
 	case "cx_context":
-		smart, _ := args["smart"].(string)
-		target, _ := args["target"].(string)
-		budget := 4000
-		if b, ok := args["budget"].(float64); ok {
-			budget = int(b)
-		}
-		depth := 2
-		if d, ok := args["depth"].(float64); ok {
-			depth = int(d)
-		}
-		return s.executeContext(smart, target, budget, depth)
-
+		return s.contextArgs(args, false)
 	case "cx_show":
 		name, _ := args["name"].(string)
 		if name == "" {
@@ -643,7 +646,12 @@ func (s *Server) registerImpactTool() error {
 // registerContextTool registers the cx_context tool
 func (s *Server) registerContextTool() error {
 	tool := mcp.NewTool("cx_context",
-		mcp.WithDescription("Assemble task-relevant context within a token budget. Use for smart context gathering."),
+		mcp.WithDescription("Start here. Give smart a task or target a file. Read matches, freshness and next actions. Use since to resume."),
+		mcp.WithBoolean("compact", mcp.Description("Return ranked locations, freshness and next actions (default true for MCP)")),
+		mcp.WithNumber("max_bytes", mcp.Description("Maximum UTF-8 bytes in the context result")),
+		mcp.WithNumber("offset", mcp.Description("Use next_offset with the same query to continue")),
+		mcp.WithString("since", mcp.Description("Compare committed scans from this Dolt revision or tag")),
+		mcp.WithBoolean("refresh", mcp.Description("Explicitly update the project index before reading. Changes the scan baseline. Default false")),
 		mcp.WithString("smart",
 			mcp.Description("Natural language task description for intent-aware context"),
 		),
@@ -803,22 +811,7 @@ func (s *Server) handleImpact(ctx context.Context, req mcp.CallToolRequest) (*mc
 
 func (s *Server) handleContext(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	s.updateActivity()
-
-	args := req.GetArguments()
-	smart, _ := args["smart"].(string)
-	target, _ := args["target"].(string)
-
-	budget := 4000
-	if b, ok := args["budget"].(float64); ok {
-		budget = int(b)
-	}
-
-	depth := 2
-	if d, ok := args["depth"].(float64); ok {
-		depth = int(d)
-	}
-
-	result, err := s.executeContext(smart, target, budget, depth)
+	result, err := s.contextArgs(req.GetArguments(), true)
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
@@ -1046,7 +1039,79 @@ func (s *Server) available(actions []output.Action) []output.Action {
 	return out
 }
 
+func (s *Server) contextArgs(args map[string]any, compact bool) (string, error) {
+	if len(args) == 0 {
+		if s.store == nil {
+			return toJSON(map[string]any{"root": s.projectRoot, "index": "missing", "start": "Run cx scan or pass refresh=true to index this project."})
+		}
+		return toJSON(map[string]any{"root": s.projectRoot, "index": "present", "start": "Pass smart with your task, target with a file or since with a scan tag."})
+	}
+	task, _ := args["smart"].(string)
+	target, _ := args["target"].(string)
+	since, _ := args["since"].(string)
+	refresh, _ := args["refresh"].(bool)
+	if v, ok := args["compact"].(bool); ok {
+		compact = v
+	}
+	req := cxcontext.Request{Task: task, Target: target, Since: since, Budget: 4000, Depth: 2}
+	for name, p := range map[string]*int{"max_bytes": &req.MaxBytes, "offset": &req.Offset, "depth": &req.Depth, "budget": &req.Budget} {
+		if v, ok := args[name]; ok {
+			n, ok := v.(float64)
+			if !ok || n < 0 || float64(int(n)) != n || (name == "budget" && n == 0) {
+				return "", fmt.Errorf("invalid %s", name)
+			}
+			*p = int(n)
+		}
+	}
+	if task != "" && target != "" {
+		return "", fmt.Errorf("choose smart or target")
+	}
+	if refresh {
+		if since != "" {
+			if s.store == nil {
+				return "", fmt.Errorf("no preceding scan")
+			}
+			ref, err := scan.Revision(s.store, since)
+			if err != nil {
+				return "", err
+			}
+			req.Since = ref
+		}
+		result, err := scan.Refresh(s.store, s.projectRoot, "", scan.Options{})
+		s.graph = nil
+		if err != nil {
+			return "", err
+		}
+		if task == "" && target == "" && since == "" {
+			return toJSON(result)
+		}
+		if s.store == nil {
+			if err := s.openIndex("cx_context", nil); err != nil {
+				return "", err
+			}
+		}
+	}
+	if !compact && since == "" && req.MaxBytes == 0 && req.Offset == 0 && !refresh {
+		return s.executeContext(task, target, req.Budget, req.Depth)
+	}
+	if task != "" || target != "" {
+		if err := s.loadGraph(); err != nil {
+			return "", err
+		}
+	}
+	b, err := cxcontext.BuildBrief(s.store, s.graph, req)
+	if err != nil {
+		return "", err
+	}
+	b.Next = s.available(b.Next)
+	data, err := b.Encode(req, "json")
+	return strings.TrimSuffix(string(data), "\n"), err
+}
+
 func (s *Server) executeContext(smart, target string, budget, depth int) (string, error) {
+	if err := s.loadGraph(); err != nil {
+		return "", err
+	}
 	if budget <= 0 {
 		return "", fmt.Errorf("budget must be positive")
 	}
@@ -1149,7 +1214,7 @@ func (s *Server) executeFind(pattern, typeFilter string, limit int) (string, err
 		}
 	}
 
-	entities, err := s.store.QueryEntities(filter)
+	entities, err := s.store.FindLocations(filter)
 	if err != nil {
 		return "", fmt.Errorf("search failed: %w", err)
 	}

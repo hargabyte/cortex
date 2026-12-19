@@ -30,7 +30,13 @@ func CompareScan(root string, db *store.Store, filter string, selection map[stri
 		return nil, 0, err
 	}
 	if len(entries) == 0 {
-		return nil, 0, fmt.Errorf("no scan data found: run 'cx scan' first")
+		meta, err := db.GetLatestScanMetadata()
+		if err != nil {
+			return nil, 0, err
+		}
+		if meta == nil {
+			return nil, 0, fmt.Errorf("no scan data found: run 'cx scan' first")
+		}
 	}
 	if filter != "" && !filepath.IsLocal(filter) {
 		return nil, 0, fmt.Errorf("expected a project-relative filter")

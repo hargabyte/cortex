@@ -27,40 +27,19 @@ var (
 
 // rootCmd represents the base command when called without any subcommands
 var rootCmd = &cobra.Command{
-	Use:   "cx [entity-or-file]",
-	Short: "Context graph CLI for codebase analysis",
-	Long: `cx is a codebase context tool that builds and queries a graph of code entities.
+	Use:   "cx [task or target]",
+	Short: "Find the code for a task and check the impact of edits",
+	Long: `Cortex  •  Start with cx. Type a task or choose a numbered action.
 
-Start with a task or a file. Run cx setup to preview project instructions.
+  cx                          Guided prompt in a terminal, quick guide in a pipe
+  cx "fix session recovery"   Ranked source locations and suggested actions
+  cx --for auth.go            Inspect a file and its neighbors
+  cx --since v1               Review changes since a scan tag
+  cx check auth.go            Check impact before editing
+  cx refresh                  Index changed files
 
-  cx [target]       Understand code (auto-detects entity/file/query)
-  cx find <pattern> Search and discover entities
-  cx check [file]   Quality gate (safety, guard, tests)
-  cx scan           Build or rebuild the code graph
-  cx call           Machine gateway (MCP tools)
-
-The bare 'cx' command auto-detects what you need:
-  cx                           Index status and suggested commands
-  cx "fix login failures"      Get focused context and next actions
-  cx --for-agents              Compact JSON startup guide
-  cx --help --for-agents       Full CLI schema
-  cx LoginUser                 Show entity details
-  cx src/auth/login.go         Safety check on file
-  cx --smart "add auth"        Smart context for task
-  cx --map                     Project skeleton
-  cx --diff                    Context for uncommitted changes
-  cx --trace LoginUser         Trace call chains
-  cx --blame LoginUser         Entity commit history
-
-Run 'cx admin' to see all administrative commands (db, tags, branches, etc.)
-
-For advanced trace/blame flags, use the full command:
-  cx trace Foo --callees --depth 3
-  cx blame Foo --limit 50 --deps
-
-Global Flags:
-  --format    Output format: yaml (default) | json | cgf (deprecated)
-  --density   Output detail level: sparse | medium (default) | dense | smart`,
+Use cx --ui for a scripted conversation. For structured access use
+cx --for-agents, cx call --list or cx serve. Run cx admin for maintenance.`,
 	Version:       Version,
 	SilenceErrors: true,
 	SilenceUsage:  true, // Don't dump usage text on errors — just print the error

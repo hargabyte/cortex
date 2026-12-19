@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"strings"
 	"text/tabwriter"
 
@@ -63,8 +64,15 @@ type SQLResult struct {
 	Count   int                      `yaml:"count" json:"count"`
 }
 
+// The embedded driver panics while collecting table statistics. Match
+// comments between keywords too, including MySQL executable comments.
+var unsupportedAnalyze = regexp.MustCompile(`(?is)\banalyze(?:\s|/\*.*?\*/|(?:--|#)[^\n]*\n)+table\b`)
+
 func runSQL(cmd *cobra.Command, args []string) error {
 	query := args[0]
+	if unsupportedAnalyze.MatchString(query) {
+		return fmt.Errorf("ANALYZE TABLE is unsupported by the embedded Dolt engine")
+	}
 
 	// Find config directory
 	cxDir, err := config.FindConfigDir(".")

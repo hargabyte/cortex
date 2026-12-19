@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 )
 
@@ -19,8 +20,8 @@ func TestDefaultConfig(t *testing.T) {
 		t.Errorf("expected default language [go], got %v", cfg.Scan.Languages)
 	}
 
-	if len(cfg.Scan.Exclude) != 7 {
-		t.Errorf("expected 7 exclude patterns, got %d", len(cfg.Scan.Exclude))
+	if !slices.Contains(cfg.Scan.Exclude, "vendor/**") || slices.Contains(cfg.Scan.Exclude, "*_test.go") {
+		t.Errorf("expected dependencies excluded and tests indexed, got %v", cfg.Scan.Exclude)
 	}
 
 	// Verify metrics defaults

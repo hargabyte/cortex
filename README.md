@@ -2,12 +2,22 @@
 
 Cortex builds a versioned map of your code for AI coding agents. Ask a question in a terminal or use MCP to find symbols, inspect callers and check the likely impact of an edit.
 
-```bash
-cx scan
-cx "fix login failures" --budget 1200
+Run one command in your project.
+
+```sh
+cx
 ```
 
-Each task returns relevant source locations, stable references for that scan and a short `next` list. An agent can choose to inspect a symbol, trace its callers or check a file. No interactive terminal is required.
+In a terminal, type a task or pick a number. For a new project choose **5** to build the index. Try **fix login failures**. Inspect the first match, trace callers or check impact using the numbered actions. Type **0** to go back and **q** to exit. Choose **8** or enter a command such as `cx find Login` directly. The prompt launches only its own binary. Use single or double quotes to group arguments.
+
+With redirected input or output, bare `cx` prints a short guide and exits. An agent can go straight to a task or drive the same menu with `--ui`.
+
+```sh
+cx "fix login failures" --format json --max-bytes 2400
+printf 'fix login failures\n1\nq\n' | cx --ui
+```
+
+[Implementation notes and measurements](docs/agent-sprints.md)
 
 ## Installation
 
@@ -68,7 +78,7 @@ Run `cx --version` to check which binary your agent finds. If `cx --for-agents` 
 
 ## Quick Start
 
-From the project root, run `cx scan` once. Use `cx setup` to preview a short reminder for future sessions. It only edits instruction files with `--write`.
+Run `cx` and choose **5**, or run `cx scan` once. Use `cx setup` to preview a short reminder for future sessions. It only edits instruction files with `--write`.
 
 ```bash
 cx setup --write                  # AGENTS.md
@@ -88,23 +98,24 @@ The managed section has start and end markers. Repeating setup updates only that
 | Assess impact before editing | `cx check src/auth/login.go` |
 | Compare files with the last scan | `cx call diff '{}'` |
 | Check staged code before rescanning | `cx check` or `cx check --all` for both Git snapshots |
-| Refresh the graph | `cx scan --incremental` |
+| Review changes since a scan | `cx --since v1` or `cx "fix login failures" --since v1` |
+| Preview or update the graph | `cx refresh --dry-run` or `cx refresh` |
 
-Startup checks for an index without opening Dolt. Use `cx --full` for graph counts and keystones, or `cx --help --for-agents` for the complete CLI schema. A project can supply a custom bare-command greeting in `.cx/PRIME.md`.
+Startup checks for an index without opening Dolt. Use `cx --full` for graph counts and keystones, or `cx --help --for-agents` for the complete CLI schema. A project can supply a custom noninteractive YAML greeting in `.cx/PRIME.md`.
 
 ## Commands
 
-Cortex has five primary commands that cover everything:
+Start with the prompt. The following commands also work directly from scripts.
 
 ### `cx [target]` — Understand Code
 
 The bare `cx` command auto-detects what you need based on the argument:
 
 ```bash
-cx                                 # Session recovery context
+cx                                 # Guided menu or noninteractive guide
 cx LoginUser                       # Show entity details
 cx src/auth/login.go               # Safety check on a file
-cx --smart "add rate limiting"     # Task-focused context assembly
+cx "add rate limiting"             # Task-focused context assembly
 cx --map                           # Project skeleton overview
 cx --diff                          # Context for uncommitted changes
 cx --trace LoginUser               # Trace call chains
@@ -115,9 +126,12 @@ cx --blame LoginUser               # Entity commit history
 - `--smart "task"` — Hybrid search (semantic + keyword + importance) within a token budget
 - `--diff` — Context for uncommitted git changes
 - `--staged` — Context for staged changes only
-- `--for <file>` — Full neighborhood context for a specific file
+- `--for <file>` — Ranked symbols and neighbors for a specific file
 - `--map` — Project skeleton with function signatures
-- `--budget N` — Estimated entity tokens (default 4000). Output metadata, warnings and actions add overhead.
+- `--budget N` estimates entity tokens. The default is 4000. Increase it when `excluded_by_budget` is present.
+- `--max-bytes N` caps the entire serialized brief, including metadata and newline. The default is at most 4096 bytes. If a single result cannot fit, Cortex reports the minimum size.
+- `--offset N` continues from `next_offset` with the same query and revision. Pages contain committed changes, ranked matches and pending files in that order.
+- `--full` with a task or file selects the extended context view. Use `cx context` for older workflows.
 - `--depth N` — Max graph hops for `--smart` (default: 2)
 
 ### `cx find <pattern>` — Search and Discover
@@ -149,12 +163,18 @@ cx check --coverage                # Coverage summary
 ### `cx scan` — Build the Code Graph
 
 ```bash
-cx scan                            # Full scan (first time or rescan)
-cx scan --incremental              # Reuse unchanged files when possible
+cx scan                            # Build once, reuse unchanged files thereafter
+cx scan --force                    # Reparse all sources
+cx scan --tag before-refactor      # Name a scan
+cx refresh --since before-refactor # Update and compare committed scans
 cx scan src/auth/                  # Scan specific directory
 ```
 
-Scans your codebase with tree-sitter, extracts entities (functions, classes, types), builds the dependency graph, computes importance scores, and commits to a versioned database.
+Scans use tree-sitter to extract symbols and dependencies, then commit to an embedded Dolt database. Go tests are indexed by default. Project exclusions in `.cx/config.yaml` still apply. A syntax error leaves the previous scan available. Use `--quiet` to suppress the summary and `--format json` for one JSON record. Diagnostics go to stderr.
+
+A scan without a path targets the project root even from a subdirectory. `cx refresh` uses the same scanner and replaces the old `catchup` workflow. Run `cx check` before updating the baseline. A dry run previews scan counts. With `--since`, the history section only compares committed snapshots.
+
+Use a Dolt revision or scan tag with `--since`. The `changes` list describes committed symbol changes, while `worktree` reports pending additions, edits and deletions from content hashes. `freshness` compares source files to the selected index. A match can still be useful when stale, but check the current source before editing. Read first and refresh explicitly.
 
 ### `cx call <tool>` — Machine Gateway
 
@@ -163,7 +183,7 @@ Direct access to all 14 Cortex tools via JSON, designed for programmatic use and
 ```bash
 cx call --list context                      # One schema, no index required
 cx call --list                              # All tool schemas
-cx call context '{"smart":"add auth","budget":8000}'
+cx call context '{"smart":"add auth","compact":true,"max_bytes":2400}'
 cx call safe '{"target":"src/api/handler.go"}'
 cx call find '{"pattern":"LoginUser"}'
 cx call show '{"name":"Store","density":"dense"}'
@@ -203,12 +223,15 @@ cx admin stale                     # Find unchanged entities
 
 ## MCP Server — IDE Integration
 
-Cortex exposes all its tools through the [Model Context Protocol](https://modelcontextprotocol.io/) (MCP), so AI IDEs can query your code graph directly without spawning CLI processes.
+Start with `cx_context` over the [Model Context Protocol](https://modelcontextprotocol.io/). The default set also includes `cx_show`, `cx_find`, `cx_trace` and `cx_safe`. Use `--tools=all` for the complete set. CLI `cx call` retains all tools. The separate daemon query interface is experimental.
+
+Pass `smart` for a task, `target` for a file or symbol, and optionally `since`, `max_bytes` and `offset`. MCP returns compact results by default. For compatibility, `cx call context` needs `"compact":true` to select the same view. The byte bound applies to the result itself, excluding the JSON-RPC or pipe wrapper. Only pass `"refresh":true` when you intend to write the index. A server releases its database lock between MCP calls.
 
 ### Starting the Server
 
 ```bash
-cx serve                           # Start MCP server (all 14 tools)
+cx serve                           # Default five tools
+cx serve --tools=all               # All 14 tools
 cx serve --tools=context,safe,find # Limit to specific tools
 cx serve --list-tools              # Show available tools
 ```

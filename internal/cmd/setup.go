@@ -15,9 +15,9 @@ const endMarker = "<!-- cortex:end -->"
 const agentGuide = startMarker + `
 ## Cortex
 
-Start code exploration with ` + "`cx --smart \"<task>\" --budget 1200`" + `. Follow the returned next actions.
-For a known file use ` + "`cx --for <path>`" + `. Check impact with ` + "`cx check <path>`" + ` before editing.
-Run ` + "`cx`" + ` after context loss. If the index is missing, run ` + "`cx scan`" + `. Verify changes with tests.
+Start or resume with ` + "`cx`" + `. Follow its menu or ask ` + "`cx \"<task>\"`" + ` for locations and next actions.
+Use ` + "`cx check <path>`" + ` before editing. Review unscanned edits before ` + "`cx refresh`" + ` updates the baseline.
+If the index is missing, run ` + "`cx scan`" + `. Verify changes with tests.
 ` + endMarker
 
 func init() {

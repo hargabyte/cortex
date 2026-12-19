@@ -15,7 +15,6 @@ func DefaultConfig() *Config {
 				"node_modules/**",
 				"dist/**",
 				"build/**",
-				"*_test.go",
 				"**/*_mock.go",
 				"**/testdata/**",
 			},
