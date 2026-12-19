@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
+## [0.10.0] - 2026-12-19
+
 - Added `cx changes` for Git-independent, paginated scan comparisons. Stale startup guidance now points to the right comparison.
 - Task results preview edits without changing the index and include direct dependents, related tests and repeated co-edits. Resume follows previously matched files across renames of symbols.
 - Improved identifier and documentation matching, reduced graph loading work and added multilingual retrieval and paired session evaluation.
