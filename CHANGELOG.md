@@ -5,6 +5,28 @@ All notable changes to Cortex (cx) will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.0] - 2026-12-18
+
+### Added
+
+- Run `cx` for a guided terminal menu. Type a task, choose an action or run a CLI command from the prompt. Scripts receive a short guide and can opt into the menu with `--ui`.
+- Task and file results include ranked locations, freshness, and follow-up actions. Use `--max-bytes` and `--offset` to control the size of each page.
+- Use `cx --since <tag>` to review changed symbols, signatures, callers and tests separately from unscanned edits.
+- Use `cx setup` to preview a project reminder or `cx --for-agents` to check the active executable, project and index.
+
+### Changed
+
+- Scans reuse unchanged files by default. Use `cx scan --force` for a complete reparse. Go test files are included unless excluded by project configuration.
+- `cx refresh` updates the project in-process. The old `catchup` command remains an alias. Run `cx check` before refreshing the baseline.
+- `cx serve` starts with five tools. Use `--tools=all` for all 14. MCP context queries use compact results by default. CLI `cx call context` accepts `"compact":true`.
+- The embedded Dolt driver is now v2.4.1. Read the [upgrade notes](docs/dolt.md) before reopening an index with history you need to preserve.
+
+### Fixed
+
+- Parse failures keep the previous graph available. Content checks detect added and removed files and edits with unchanged timestamps.
+- Refresh avoids invoking another binary on PATH. MCP releases the index lock between requests.
+- Exact-name lookups skip graph construction. Scan summaries keep progress off structured stdout.
+
 ## [0.5.0] - 2026-02-10
 
 ### Added - Targeted Context, Blast Radius Analysis, and Dead Code Intelligence

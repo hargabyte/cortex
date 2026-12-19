@@ -107,6 +107,7 @@ jobs:
       - name: Create Release
         uses: softprops/action-gh-release@v2
         with:
+          fail_on_unmatched_files: true
           files: |
             artifacts/cx-linux-amd64/cx-linux-amd64
             artifacts/cx-linux-arm64/cx-linux-arm64
@@ -116,6 +117,12 @@ jobs:
             checksums-sha256.txt
           generate_release_notes: true
           body: |
+            ## Start with Cortex
+
+            Run `cx` in a project to open the guided menu. Choose **5** to index it, then describe a task. Agents running without a terminal can use `cx --for-agents` or call `cx_context` over MCP.
+
+            See the [changelog](https://github.com/hargabyte/cortex/blob/${{ github.ref_name }}/CHANGELOG.md) for changes and the [upgrade notes](https://github.com/hargabyte/cortex/blob/${{ github.ref_name }}/docs/dolt.md) for existing indexes.
+
             ## Installation
 
             Download the binary for your platform below, or use:
@@ -140,10 +147,10 @@ jobs:
 
             ```bash
             cd your-project
-            cx scan              # Build the code graph
-            cx --smart "task"    # Get task-focused context
-            cx find Login        # Search for entities
-            cx check file.go     # Safety check before editing
+            cx scan                        # Build or update the code graph
+            cx "fix login failures"        # Find relevant code
+            cx check src/auth/login.go     # Check impact before editing
+            cx setup                       # Preview a reminder for future sessions
             ```
 
             See the [README](https://github.com/hargabyte/cortex#readme) for full documentation.
