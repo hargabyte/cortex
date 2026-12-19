@@ -1,9 +1,11 @@
 package context
 
 import (
+	"path"
 	"path/filepath"
 	"sort"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/anthropics/cx/internal/extract"
@@ -11,141 +13,267 @@ import (
 	"github.com/anthropics/cx/internal/store"
 )
 
-// Search both identifiers and their enclosing module. A task often
-// names the module and the operation in the opposite order to the code.
-func (sc *SmartContext) symbolSeeds(intent *Intent) ([]*EntryPoint, error) {
-	terms := intent.Keywords
-	if len(terms) == 0 {
-		return nil, nil
+// Normalize whole identifier tokens. Partial words never count as exact hits.
+var concepts = func() map[string]string {
+	m := map[string]string{}
+	for _, group := range []string{
+		"dependency dependencies dep deps", "auth authentication authenticate", "login signin",
+		"change changes changed drift diff modified", "delete deleted removed remove",
+		"test tests testing", "scan scanning scanned scanner", "detect detection compare comparison",
+		"extract extracted extraction extracting", "exclude excludes excluding skip ignore ignored",
+		"config configuration settings", "auto automatic automatically", "refresh update refreshing",
+		"parse parsing parsed parser", "save saved saving persist", "search searching lookup",
+		"retry retries backoff", "delay wait waiting pause", "load loading loaded", "store storage storing", "create creation",
+		"suggest suggested suggestions recommend recommendations related", "score scoring ranking rank",
+		"setup install installing installation", "start startup initialization initialize",
+		"dir directory folder folders", "response output result results", "limit limits max maximum",
+		"page pages paging pagination offset", "bytes byte", "write writes writing writable",
+		"serve server serving", "download downloads downloaded downloading", "task tasks",
+		"session sessions", "file files", "symbol symbols", "call calls calling", "user users",
+		"token tokens", "parseerror syntaxerror", "build builder", "validate validation validating",
+		"permission permissions", "reserve reservation", "request requests", "index indexing indexed",
+	} {
+		words := strings.Fields(group)
+		for _, word := range words {
+			m[word] = words[0]
+		}
 	}
-	terms = terms[:min(len(terms), 8)]
-	phrase := strings.Join(terms, "")
-	words := append([]string(nil), terms...)
+	return m
+}()
+
+func concept(word string) string {
+	if c, ok := concepts[word]; ok {
+		return c
+	}
+	return word
+}
+
+type symbolQuery struct {
+	terms, keys     []string
+	explicit        map[string]bool
+	phrase, acronym string
+	tests           bool
+}
+
+func newSymbolQuery(intent *Intent) symbolQuery {
+	q := symbolQuery{explicit: map[string]bool{}, tests: wantsTests(intent)}
 	for _, mention := range intent.EntityMentions {
-		if strings.EqualFold(mention, phrase) {
-			parts := splitCamelCase(mention)
-			if len(parts) > 1 {
-				words = parts
-			}
+		q.explicit[strings.ToLower(mention)] = true
+	}
+	seen := map[string]bool{}
+	terms := intent.Keywords
+	// Also try package-qualified operations (LoadConfig -> config.Load).
+	if len(intent.EntityMentions) == 1 {
+		if parts := splitCamelCase(intent.EntityMentions[0]); len(parts) > 1 {
+			terms = append(parts, terms...)
+			seen[strings.ToLower(intent.EntityMentions[0])] = true
+		}
+	}
+	for _, term := range terms {
+		// Conversational filler should not dilute evidence from actual code terms.
+		switch term {
+		case "please", "decide", "decides", "belongs", "easier", "shown", "showing", "type", "allowing", "above", "when", "last", "existing", "fails", "wrong", "using", "used", "find", "code", "does", "work", "working", "want", "where", "make", "get", "should":
+			continue
+		}
+		if seen[term] {
+			continue
+		}
+		seen[term] = true
+		q.terms = append(q.terms, term)
+		q.keys = append(q.keys, concept(term))
+		if len(q.terms) == 12 {
 			break
 		}
 	}
-	for i, word := range words {
-		for _, suffix := range []string{"ation", "ion", "ing", "age", "s"} {
-			if len(word) >= 4+len(suffix) && strings.HasSuffix(word, suffix) {
-				word = strings.TrimSuffix(word, suffix)
+	if len(q.terms) == 0 && len(intent.Keywords) > 0 {
+		q.terms = []string{intent.Keywords[0]}
+		q.keys = []string{concept(q.terms[0])}
+	}
+	q.phrase = strings.Join(q.terms, "")
+	if len(q.terms) >= 3 {
+		for _, term := range q.terms {
+			r, _ := utf8.DecodeRuneInString(term)
+			q.acronym += string(r)
+		}
+	}
+	return q
+}
+
+type evidence struct {
+	score  float64
+	reason string
+	exact  bool
+}
+
+func (q symbolQuery) rank(name, file string) evidence {
+	if len(q.terms) == 0 {
+		return evidence{}
+	}
+	lower := strings.ToLower(name)
+	flat := strings.ReplaceAll(lower, "_", "")
+	if lower == q.phrase || flat == q.phrase || q.explicit[lower] {
+		return evidence{8, "exact symbol", true}
+	}
+	words := splitCamelCase(name)
+	module := strings.ToLower(file)
+	base := strings.TrimSuffix(path.Base(module), path.Ext(module))
+	dirs := strings.Split(strings.TrimSuffix(module, path.Ext(module)), "/")
+	hits, literal, contextHits, baseHits := 0, 0, 0, 0
+	var matched []string
+	for i, key := range q.keys {
+		inName := false
+		for _, word := range words {
+			if word == q.terms[i] {
+				literal++
+			}
+			if concept(word) == key || (len(key) >= 4 && strings.HasPrefix(word, key)) {
+				inName = true
 				break
 			}
 		}
-		// Common long terms have abbreviated counterparts in identifiers.
-		if utf8.RuneCountInString(word) >= 8 {
-			word = string([]rune(word)[:4])
+		inPath := false
+		for _, part := range dirs {
+			if concept(part) == key || len(key) >= 4 && strings.HasPrefix(part, key) {
+				inPath = true
+				break
+			}
 		}
-		words[i] = word
+		if concept(base) == key || (len(key) >= 4 && strings.HasPrefix(base, key)) {
+			baseHits++
+		}
+		if inName {
+			hits++
+			matched = append(matched, q.terms[i])
+		} else if inPath {
+			contextHits++
+		}
+	}
+	n := len(q.terms)
+	score := float64(hits)*1.4 + float64(contextHits)*0.95 + float64(baseHits)*0.38 + float64(literal)*0.22
+	reason := "symbol and file match"
+	switch {
+	case n > 1 && literal == n && strings.Contains(flat, q.phrase):
+		score += 1.7
+		reason = "symbol phrase"
+	case n > 1 && literal == n:
+		score += 1
+		reason = "all terms in symbol"
+	case q.acronym != "" && (flat == q.acronym || (base == q.acronym && hits > 0)):
+		score += 3.2
+		reason = "acronym matches task"
+	case hits == 0:
+		return evidence{}
+	case hits+contextHits == n:
+		score += 0.8
+		if contextHits == 0 {
+			reason = "related symbol terms"
+		}
+	case hits+contextHits >= 2:
+		reason = "partial match: " + strings.Join(matched, ", ")
+	case n == 1:
+		reason = "identifier token"
+	default:
+		return evidence{}
+	}
+	if !q.tests && (strings.HasPrefix(name, "Test") || testPath(module)) {
+		score *= 0.33
+	}
+	// Avoid promoting a local variable above the operation it describes.
+	score += 0.25 / float64(1+len(words))
+	return evidence{min(7.5, score), reason, false}
+}
+
+// A comment can identify behavior even when the operation has a short
+// generic name. Count distinct whole concepts and keep exact symbols ahead.
+func (q symbolQuery) documented(name, file, doc string) evidence {
+	m := q.rank(name, file)
+	if m.exact || len(q.keys) < 3 || doc == "" {
+		return m
+	}
+	var mask uint16
+	var hits int
+	for _, word := range strings.FieldsFunc(strings.ToLower(doc), func(r rune) bool { return !unicode.IsLetter(r) && !unicode.IsDigit(r) }) {
+		key := concept(word)
+		for i, k := range q.keys {
+			if k == key {
+				if mask&(1<<i) == 0 {
+					mask |= 1 << i
+					hits++
+				}
+				break
+			}
+		}
+	}
+	if hits >= 2 && (q.tests || !testPath(file)) {
+		score := float64(hits) * 1.38
+		if score > m.score {
+			m.reason = "documentation matches task"
+		}
+		m.score = min(7.8, max(m.score, score)+min(m.score, score)*0.25)
+	}
+	return m
+}
+
+func (sc *SmartContext) symbolSeeds(intent *Intent) ([]*EntryPoint, error) {
+	q := newSymbolQuery(intent)
+	if len(q.terms) == 0 {
+		return nil, nil
 	}
 	type candidate struct {
-		id     string
-		score  float64
-		reason string
+		id    string
+		match evidence
+		live  *store.Entity
 	}
 	var matches []candidate
-	acronym := ""
-	if len(terms) >= 3 {
-		for _, term := range terms {
-			r, _ := utf8.DecodeRuneInString(term)
-			acronym += string(r)
-		}
-	}
-	err := sc.store.VisitSymbols(func(id, name, path string) {
-		lower := strings.ToLower(name)
-		flat := strings.ReplaceAll(lower, "_", "")
-		module := strings.ToLower(path)
-		hits, contextHits := 0, 0
-		for _, word := range words {
-			if strings.Contains(flat, word) {
-				hits++
-			} else if strings.Contains(module, word) {
-				contextHits++
-			}
-		}
-		base := strings.TrimSuffix(filepath.Base(module), filepath.Ext(module))
-		var score float64
-		reason := "symbol and file match"
-		switch {
-		case lower == phrase || flat == phrase:
-			score = 5
-			reason = "exact symbol"
-		case len(terms) > 1 && strings.Contains(flat, phrase):
-			score = 4
-			reason = "symbol phrase"
-		case acronym != "" && (flat == acronym || strings.TrimSuffix(filepath.Base(module), filepath.Ext(module)) == acronym && strings.Contains(flat, terms[len(terms)-1])):
-			score = 3.6
-			reason = "acronym matches task"
-		case len(words) > 1 && hits == len(words):
-			score = 3.5
-			reason = "all terms in symbol"
-		case hits > 0 && hits+contextHits == len(words):
-			score = 3
-		case len(words) > 1 && hits > 0 && matchesConcept(words, flat, module):
-			score = 2.8
-			reason = "related operation in matching module"
-		case len(words) >= 3 && hits >= 2:
-			score = 2.5
-			reason = "multiple terms in symbol"
-		default:
-			for _, term := range terms {
-				if lower == term {
-					score = 2
-					reason = "exact term"
-					break
-				}
-			}
-		}
-		if score == 0 {
+	err := sc.store.VisitSymbols(len(q.keys) >= 3, func(id, name, file, doc string) {
+		if sc.options.Overlay.replaced(file) {
 			return
 		}
-		if score < 5 && !wantsTests(intent) && (strings.HasPrefix(name, "Test") || testPath(module)) {
-			score *= 0.6
+		m := q.documented(name, file, doc)
+		if m.score > 0 {
+			matches = append(matches, candidate{id, m, nil})
 		}
-		if hits > 0 && len(words) >= 2 && score < 4 {
-			// Prefer definitions in a module named for the subject.
-			for _, word := range words {
-				if strings.HasPrefix(base, word) || (len(base) >= 3 && strings.HasPrefix(word, strings.TrimSuffix(base, "s"))) {
-					score += 0.38
-				} else if strings.Contains(module, word) {
-					score += 0.1
-				}
-			}
-		}
-		if score < 4 {
-			for _, term := range terms {
-				if strings.Contains(flat, term) {
-					score += 0.08
-				}
-			}
-		}
-		score += 0.1 / float64(1+len(name))
-		matches = append(matches, candidate{id, score, reason})
 	})
 	if err != nil {
 		return nil, err
 	}
-	sort.Slice(matches, func(i, j int) bool {
-		if matches[i].score != matches[j].score {
-			return matches[i].score > matches[j].score
+	for _, e := range sc.options.Overlay.rows() {
+		m := q.documented(e.Name, e.FilePath, e.DocComment)
+		if m.score > 0 {
+			matches = append(matches, candidate{e.ID, m, e})
 		}
-		return matches[i].id < matches[j].id
+	}
+	sort.Slice(matches, func(i, j int) bool {
+		a, b := matches[i], matches[j]
+		if a.match.score != b.match.score {
+			return a.match.score > b.match.score
+		}
+		if (a.live != nil) != (b.live != nil) {
+			return a.live != nil
+		}
+		return a.id < b.id
 	})
 	var points []*EntryPoint
-	for _, m := range matches[:min(10, len(matches))] {
-		e, err := sc.store.GetEntity(m.id)
-		if err != nil {
-			return nil, err
-		}
+	for _, m := range matches[:min(14, len(matches))] {
+		e := m.live
 		if e == nil {
-			continue
+			e, err = sc.store.GetEntity(m.id)
+			if err != nil {
+				return nil, err
+			}
+			if e == nil {
+				continue
+			}
 		}
-		points = append(points, &EntryPoint{Entity: e, ID: e.ID, Name: e.Name, Type: e.EntityType, Location: formatLocation(e), Relevance: m.score, Reason: m.reason, Source: SourceExplicitMention})
+		source := SourceKeywordMatch
+		if m.match.exact {
+			source = SourceExplicitMention
+		}
+		score := m.match.score
+		if !m.match.exact && (e.EntityType == "var" || e.EntityType == "const") {
+			score *= 0.65
+		}
+		points = append(points, &EntryPoint{Entity: e, ID: e.ID, Name: e.Name, Type: e.EntityType, Location: formatLocation(e), Relevance: score, Reason: m.match.reason, Source: source})
 	}
 	return points, nil
 }
@@ -155,6 +283,11 @@ func testPath(file string) bool {
 }
 
 func wantsTests(intent *Intent) bool {
+	for _, w := range intent.Keywords {
+		if w == "production" {
+			return false
+		}
+	}
 	if intent.ActionVerb == "test" {
 		return true
 	}
@@ -164,42 +297,6 @@ func wantsTests(intent *Intent) bool {
 		}
 	}
 	return false
-}
-
-// Common task vocabulary often differs from code vocabulary. Require a
-// literal hit too, so a synonym alone cannot pull an unrelated module in.
-func matchesConcept(words []string, name, path string) bool {
-	for _, word := range words {
-		if strings.Contains(name, word) || strings.Contains(path, word) {
-			continue
-		}
-		var aliases []string
-		switch word {
-		case "change", "changes", "changed":
-			aliases = []string{"diff", "drift", "modified"}
-		case "detect", "detection":
-			aliases = []string{"compare", "check", "discover"}
-		case "login", "signin":
-			aliases = []string{"authenticate", "signin", "login"}
-		case "remove", "delete":
-			aliases = []string{"delete", "remove"}
-		case "retry", "retries":
-			aliases = []string{"retry", "backoff"}
-		default:
-			return false
-		}
-		found := false
-		for _, a := range aliases {
-			if strings.Contains(name, a) || strings.Contains(path, a) {
-				found = true
-				break
-			}
-		}
-		if !found {
-			return false
-		}
-	}
-	return true
 }
 
 func textEvidence(e *store.Entity, intent *Intent) float64 {
@@ -223,8 +320,9 @@ func textEvidence(e *store.Entity, intent *Intent) float64 {
 	return score
 }
 
-// Reserve some of the first page for alternate locations on ambiguous
-// searches. Preserve exact matches and the strongest result in each file.
+// diversify adjusts search ranking for ambiguous tasks. Keep exact results
+// first and prevent tests or multiple symbols in one file from crowding out
+// alternative production code locations.
 func diversify(points []*EntryPoint, intent *Intent) []*EntryPoint {
 	if len(points) < 3 || len(intent.Keywords) < 2 {
 		return points

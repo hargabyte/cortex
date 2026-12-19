@@ -26,6 +26,7 @@ cx "fix login failures"
 | Who calls this function? | `cx --trace LoginUser` | A chain of callers |
 | What else could this edit affect? | `cx check src/auth/login.go` | Dependencies and potential risks |
 | Which tests should I run? | `cx check --test` | Test suggestions for the changes |
+| Is my index out of date? | `cx changes` | Added, modified and removed source files, including untracked files |
 | What changed while I was away? | `cx --since before-refactor` | Changes between scans and a separate list of pending edits |
 | How do I get back on track? | `cx` | The guided menu or a short project guide |
 
@@ -163,7 +164,13 @@ cx "fix login failures" --format json --max-bytes 2400
 
 Startup checks file metadata within a short time budget. A hint of `likely_current` is provisional. Older indexes and incomplete checks report `unknown`. A full scan or refresh creates the metadata for later sessions.
 
-Task queries compare file contents. If `freshness` is `stale`, inspect `worktree` and review edits before refreshing. Matches include a location, reason and qualitative confidence. A `pending` marker means a file has changed or disappeared. Cortex withholds suggested actions for a stale top location. `suggested_tests` favors callers in test files, then nearby tests. Verify the source and run the tests.
+Task queries compare file contents. When `freshness` is `stale`, run `cx changes` even outside Git. Use `cx changes --offset N` with the returned `next_offset`, or `cx changes --full` for all files. Review edits before `cx refresh`.
+
+Cortex previews changed symbols in memory and hides deleted locations. A `live source` result uses the current file on disk. The preview normally covers up to 32 files and 2 MiB, allowing an extra explicitly targeted file. Files over 1 MiB and incomplete parses can fall back to a labeled prior scan. Pending top results omit graph actions until refresh.
+
+For indexed matches, look for `direct_dependents`, `suggested_tests` and `next`. Test suggestions favor graph evidence, then nearby test files. The graph reflects the last scan. `often_changed_with` ranks up to three files edited together in at least two of the last twelve local scan commits. Cortex skips bulk edits and ignores the disposable cache when the Dolt revision differs.
+
+`--remember` saves your query, revision and a short list of matched files and tests in your user cache. `--resume` includes changes to those files even after symbols are renamed. Use `--forget` to remove the bookmark.
 
 For example, with `jq` installed, send the first suggested action back to Cortex.
 
@@ -312,13 +319,15 @@ For clients that use an `mcpServers` configuration, add this entry.
 
 Start with `cx_context` and pass `{"smart":"fix login failures","max_bytes":2400}`. For a known file, pass `{"target":"src/auth/login.go"}`. Use `since` for history and `offset` for the next page. The managed Codex server adds `cx_diff` and rejects `refresh`. Review edits, then use `cx refresh` in the CLI.
 
-MCP returns compact context by default. For compatibility, `cx call context` selects the same view with `"compact":true`. The byte limit covers the context result itself. The transport adds its own envelope.
+Read-only MCP requires compact context, with at most 65,536 result bytes, 32,000 estimated entity tokens and eight hops. `cx_diff` accepts `max_bytes` and `offset`, with a default limit of 4,096 bytes. MCP returns compact context by default. For compatibility, `cx call context` selects the same view with `"compact":true`. The byte limit covers the context result itself. The transport adds its own envelope.
 
 ---
 
 ## Evaluate Cortex
 
-Run `python scripts/eval-search.py ./cx` with Python 3.10+ and a built binary. It checks 20 queries against a temporary copy of Cortex and eight more against small Python and TypeScript projects. The default target is 90% of expected files in the first three results.
+Run `python scripts/eval-search.py ./cx` with Python 3.10+ and a built binary. It checks 20 queries against a temporary copy of Cortex and eight more against small Python and TypeScript projects. The default target is 95% of expected files in the first three results.
+
+Run `python scripts/eval-workflows.py ./cx` for longer questions and 250 controlled searches across eight languages. See [evaluation](docs/evaluation.md) for the methodology and paired agent session measurements.
 
 Usage counts are off by default. Set `CX_USAGE=1` for the processes you want to measure and run `cx doctor` with the same setting. The local file `cortex/usage.bin` in the OS user cache contains one event byte per counted operation, up to 1 MiB. It has no queries, paths, timestamps or network reporting. Counts measure activity and cannot distinguish prompted from voluntary use.
 

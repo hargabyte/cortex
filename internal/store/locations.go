@@ -1,6 +1,9 @@
 package store
 
-import "fmt"
+import (
+	"database/sql"
+	"fmt"
+)
 
 // FindLocations reads only columns exposed by cx_find. Probe the name
 // index before searching substrings, which require scanning the names.
@@ -62,18 +65,23 @@ func (s *Store) FindLocations(f EntityFilter) ([]*Entity, error) {
 
 // VisitSymbols streams a compact projection for word matching. Hydrate
 // bodies only for the top candidates, regardless of the number of terms.
-func (s *Store) VisitSymbols(visit func(id, name, path string)) error {
-	rows, err := s.db.Query("SELECT id,name,file_path FROM entities WHERE status='active' AND entity_type<>'import'")
+func (s *Store) VisitSymbols(withDocs bool, visit func(id, name, path, doc string)) error {
+	docField := "''"
+	if withDocs {
+		docField = "doc_comment"
+	}
+	rows, err := s.db.Query("SELECT id,name,file_path," + docField + " FROM entities WHERE status='active' AND entity_type<>'import'")
 	if err != nil {
 		return err
 	}
 	defer rows.Close()
 	for rows.Next() {
 		var id, name, path string
-		if err := rows.Scan(&id, &name, &path); err != nil {
+		var doc sql.NullString
+		if err := rows.Scan(&id, &name, &path, &doc); err != nil {
 			return err
 		}
-		visit(id, name, path)
+		visit(id, name, path, doc.String)
 	}
 	return rows.Err()
 }

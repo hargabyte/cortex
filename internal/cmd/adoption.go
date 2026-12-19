@@ -33,7 +33,7 @@ func sessionHook(cmd *cobra.Command) error {
 	if !ok {
 		hint += " No local index detected."
 	} else if state, _ := scan.FreshnessHint(root, 60*time.Millisecond); state == "stale" {
-		hint += " Review edits with cx check --all before refreshing."
+		hint += " Review edits with cx changes before refreshing."
 	}
 	return json.NewEncoder(cmd.OutOrStdout()).Encode(map[string]any{"hookSpecificOutput": map[string]string{"hookEventName": "SessionStart", "additionalContext": hint}})
 }

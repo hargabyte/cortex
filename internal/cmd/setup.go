@@ -174,22 +174,36 @@ func updateBlock(data []byte, remove bool, startMarker, endMarker, guide string)
 	}
 	block := strings.ReplaceAll(guide, "\n", nl)
 	i, j := strings.Index(text, startMarker), strings.Index(text, endMarker)
+	// Remember which separator belongs to us, including across repeated installs.
+	separator := "<!-- cortex:joined -->"
+	if startMarker == mcpBegin {
+		separator = "# cortex:joined"
+	}
 	if i < 0 && j < 0 {
+		if !remove && strings.HasSuffix(text, separator+nl) {
+			return nil, fmt.Errorf("unmanaged Cortex separator, leaving file untouched")
+		}
 		if remove {
 			return data, nil
 		}
 		if text != "" && !strings.HasSuffix(text, "\n") {
-			text += nl
+			text += nl + separator + nl
 		}
 		return []byte(text + block + nl), nil
 	}
-	if i < 0 || j < i || strings.Count(text, startMarker) != 1 || strings.Count(text, endMarker) != 1 {
+	if i < 0 || j < i || (i > 0 && text[i-1] != '\n') || strings.TrimSpace(strings.SplitN(text[j+len(endMarker):], "\n", 2)[0]) != "" || strings.Count(text, startMarker) != 1 || strings.Count(text, endMarker) != 1 {
 		return nil, fmt.Errorf("ambiguous Cortex markers, leaving file untouched")
 	}
 	rest := text[j+len(endMarker):]
 	if remove {
 		block = ""
 		rest = strings.TrimPrefix(rest, nl)
+		if prefix := nl + separator + nl; strings.HasSuffix(text[:i], prefix) {
+			i -= len(prefix)
+			if rest != "" {
+				i += len(nl)
+			}
+		}
 	}
 	return []byte(text[:i] + block + rest), nil
 }

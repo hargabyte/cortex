@@ -11,6 +11,7 @@
 | `cx "fix login failures" --budget 1200` | Find entry points and follow the suggested actions |
 | `cx --for src/auth.go` | Inspect a path and related symbols |
 | `cx check` | Inspect the staged Git snapshot |
+| `cx changes [path]` | Compare the working tree with the last scan, including untracked files. Use `--detailed` for hashes and `--offset` to continue. |
 | `cx check --all` | Check staged and unstaged snapshots separately |
 | `cx call --list context` | Inspect one tool schema without an index |
 | `cx call --pipe` | Send one JSON object per line, using the `tool` and `args` in a suggested action |

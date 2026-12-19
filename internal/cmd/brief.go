@@ -14,11 +14,11 @@ import (
 func runBrief(cmd *cobra.Command, task, target string) error {
 	return queryBrief(cmd, task, target, cxSince)
 }
-func queryBrief(cmd *cobra.Command, task, target, since string) error {
+func queryBrief(cmd *cobra.Command, task, target, since string, files ...string) error {
 	if outputFormat != "json" && outputFormat != "jsonl" && outputFormat != "yaml" {
 		return fmt.Errorf("choose yaml or json for compact results")
 	}
-	req := cxcontext.Request{Task: task, Target: target, Budget: contextMaxTokens, Depth: contextDepth, MaxBytes: cxMaxBytes, Offset: cxOffset, Since: since}
+	req := cxcontext.Request{Task: task, Target: target, Budget: contextMaxTokens, Depth: contextDepth, MaxBytes: cxMaxBytes, Offset: cxOffset, Since: since, PreviousFiles: files}
 	dir, err := config.FindConfigDir(".")
 	if err != nil {
 		return fmt.Errorf("run cx scan first: %w", err)
@@ -51,7 +51,7 @@ func queryBrief(cmd *cobra.Command, task, target, since string) error {
 		return err
 	}
 	if save, _ := cmd.Flags().GetBool("remember"); save {
-		if err := rememberTask(filepath.Dir(dir), savedTask{Task: task, Target: target, Revision: b.Revision}); err != nil {
+		if err := rememberTask(filepath.Dir(dir), savedTask{Task: task, Target: target, Revision: b.Revision, Files: b.FocusFiles()}); err != nil {
 			return err
 		}
 	}

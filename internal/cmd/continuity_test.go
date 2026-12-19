@@ -40,6 +40,18 @@ func TestTaskContinuity(t *testing.T) {
 	if err := json.Unmarshal([]byte(out), &b); err != nil || b.Freshness != "current" || len(b.Changes) == 0 || b.Since == "" {
 		t.Fatal(out, err)
 	}
+	p.write("security_test.go", "package sample\nfunc TestDifferentName() {}\n")
+	p.cx("refresh")
+	b = brief(t, p, "--resume")
+	var found bool
+	for _, c := range b.Changes {
+		if c.Name == "TestDifferentName" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("lost related test on resume: %+v", b)
+	}
 	p.cx("--forget")
 	p.run(1, "", "--resume")
 }

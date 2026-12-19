@@ -692,6 +692,9 @@ func (o Options) run(scanPath string, storeDB *store.Store, result *Summary) (ru
 		if result.Revision, err = storeDB.DoltCommit(commitMsg); err != nil {
 			return fmt.Errorf("commit scan: %w", err)
 		}
+		if len(indexed) > 0 && result.Before != result.Revision {
+			recordEdits(cxDir, result.Before, result.Revision, indexed, update)
+		}
 		if o.Verbose {
 			w.WriteComment(fmt.Sprintf("Dolt commit: %s", commitMsg))
 		}
@@ -756,7 +759,33 @@ func scanFilePass1(path, basePath string, p *parser.Parser, hashes map[string]st
 		}
 	}
 
-	// Parse file
+	return parseSource(path, basePath, relPath, fileHash, p, content, stats)
+}
+
+// ReadSymbols runs the normal parser on one in-memory working file, without
+// changing any database rows or retaining the parser's native memory.
+func ReadSymbols(root, rel string, source []byte) ([]*store.Entity, error) {
+	p, err := parser.NewParser(parser.LanguageFromExtension(filepath.Ext(rel)))
+	if err != nil {
+		return nil, err
+	}
+	defer p.Close()
+	stats := new(scanStats)
+	fr := parseSource(filepath.Join(root, rel), root, rel, "", p, source, stats)
+	if fr == nil {
+		return nil, fmt.Errorf("could not parse %s", rel)
+	}
+	defer fr.parseResult.Close()
+	var rows []*store.Entity
+	for _, item := range fr.entities {
+		e := item.Entity
+		_, row := scanEntity(e, e.GenerateEntityID(), nil, stats)
+		rows = append(rows, row)
+	}
+	return rows, nil
+}
+
+func parseSource(path, basePath, relPath, fileHash string, p *parser.Parser, content []byte, stats *scanStats) *fileScanResult {
 	result, err := p.Parse(content)
 	if err != nil {
 		stats.errors++

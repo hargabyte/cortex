@@ -76,13 +76,15 @@ func IsTestFile(filePath, language string) bool {
 			base = filePath[idx+1:]
 		}
 		return strings.HasPrefix(base, "test_") ||
-			strings.HasSuffix(base, "_test.py") ||
+			strings.HasSuffix(base, "_test.py") || strings.HasPrefix(filePath, "tests/") ||
 			strings.Contains(filePath, "/tests/")
 	case "rust":
 		// Files in tests/ directory or modules named tests
 		return strings.Contains(filePath, "/tests/") ||
 			strings.HasPrefix(filePath, "tests/") ||
 			strings.HasSuffix(filePath, "_test.rs")
+	case "csharp":
+		return strings.HasSuffix(filePath, "Test.cs") || strings.HasSuffix(filePath, "Tests.cs")
 	case "java":
 		// *Test.java, *Tests.java, Test*.java
 		base := filePath

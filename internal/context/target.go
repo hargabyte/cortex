@@ -366,9 +366,11 @@ func FindRelatedTests(storeDB *store.Store, e *store.Entity) []*store.Entity {
 	case ".ts", ".tsx", ".js", ".jsx":
 		candidates = []string{stem + ".test" + ext, stem + ".spec" + ext}
 	case ".java":
-		candidates = []string{stem + "Test.java"}
+		candidates = []string{stem + "Test.java", stem + "Tests.java", "Test" + base}
+	case ".cs":
+		candidates = []string{stem + "Tests.cs", stem + "Test.cs"}
 	}
-	var matching, other []*store.Entity
+	var exact, matching, other []*store.Entity
 	for _, file := range candidates {
 		entities, err := storeDB.QueryEntities(store.EntityFilter{FilePath: dir + file, Status: "active"})
 		if err != nil {
@@ -378,15 +380,17 @@ func FindRelatedTests(storeDB *store.Store, e *store.Entity) []*store.Entity {
 			if te.FilePath != dir+file || !testFunction(te) {
 				continue
 			}
-			if strings.Contains(strings.ToLower(te.Name), strings.ToLower(e.Name)) {
+			if strings.EqualFold(strings.TrimPrefix(strings.TrimPrefix(te.Name, "Test"), "test_"), e.Name) {
+				exact = append(exact, te)
+			} else if strings.Contains(strings.ToLower(te.Name), strings.ToLower(e.Name)) {
 				matching = append(matching, te)
 			} else {
 				other = append(other, te)
 			}
 		}
 	}
-	if len(matching) > 0 {
-		return matching
+	if len(exact) > 0 || len(matching) > 0 {
+		return append(exact, matching...)
 	}
 	return other
 }
@@ -406,19 +410,24 @@ func testFunction(e *store.Entity) bool {
 
 // Prefer tests with actual call edges. Fall back to sibling test files when
 // language extraction or dynamic dispatch leaves the call graph incomplete.
-func suggestTests(db *store.Store, g *graph.Graph, e *store.Entity, pending map[string]string) []string {
+func neighborhood(db *store.Store, g *graph.Graph, e *store.Entity, pending map[string]string) (tests, dependents []string) {
 	if testPath(e.FilePath) {
-		return nil
+		return nil, nil
 	}
-	var tests []string
 	ids := append([]string(nil), g.Predecessors(e.ID)...)
 	sort.Strings(ids)
 	for _, id := range ids[:min(24, len(ids))] {
 		te, err := db.GetEntity(id)
-		if err == nil && testFunction(te) && pending[te.FilePath] == "" {
+		if err != nil || te == nil || te.Status != "active" || pending[te.FilePath] != "" {
+			continue
+		}
+		if !testPath(te.FilePath) && len(dependents) < 3 {
+			dependents = append(dependents, te.Name+" "+formatLocation(te))
+		}
+		if testFunction(te) && len(tests) < 3 {
 			tests = append(tests, formatLocation(te))
 		}
-		if len(tests) == 3 {
+		if len(tests) == 3 && len(dependents) == 3 {
 			break
 		}
 	}
@@ -433,7 +442,7 @@ func suggestTests(db *store.Store, g *graph.Graph, e *store.Entity, pending map[
 		}
 	}
 	sort.Strings(tests)
-	return tests
+	return tests, dependents
 }
 
 // estimateTokensForEntity estimates tokens for a single entity at given density.

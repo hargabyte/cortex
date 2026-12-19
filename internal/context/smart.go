@@ -96,6 +96,7 @@ type SmartContextResult struct {
 
 // SmartContextOptions configures the smart context assembly.
 type SmartContextOptions struct {
+	Overlay *workingView
 	// Use recent local edits only to break ties between equally relevant hits.
 	Pending         map[string]string
 	TaskDescription string  // Natural language task description
@@ -477,6 +478,11 @@ func (sc *SmartContext) findEntryPoints(intent *Intent) ([]*EntryPoint, error) {
 	for _, ep := range entryPoints {
 		seenIDs[ep.ID] = true
 	}
+	// A resolved identifier already has its complete set of name matches.
+	// Avoid the additional full text queries on this common navigation path.
+	if len(entryPoints) > 0 && entryPoints[0].Source == SourceExplicitMention && len(intent.EntityMentions) == 1 && len(intent.Keywords) == 1 {
+		return entryPoints, nil
+	}
 	// First, search for explicitly mentioned entities
 	for _, mention := range intent.EntityMentions {
 		results, err := sc.store.SearchEntities(store.SearchOptions{
@@ -488,7 +494,7 @@ func (sc *SmartContext) findEntryPoints(intent *Intent) ([]*EntryPoint, error) {
 		}
 
 		for _, r := range results {
-			if seenIDs[r.Entity.ID] {
+			if sc.options.Overlay.replaced(r.Entity.FilePath) || seenIDs[r.Entity.ID] {
 				continue
 			}
 			seenIDs[r.Entity.ID] = true
@@ -521,7 +527,7 @@ func (sc *SmartContext) findEntryPoints(intent *Intent) ([]*EntryPoint, error) {
 		})
 		if err == nil {
 			for _, r := range results {
-				if seenIDs[r.Entity.ID] {
+				if sc.options.Overlay.replaced(r.Entity.FilePath) || seenIDs[r.Entity.ID] {
 					continue
 				}
 				seenIDs[r.Entity.ID] = true
@@ -550,7 +556,7 @@ func (sc *SmartContext) findEntryPoints(intent *Intent) ([]*EntryPoint, error) {
 		// individually relevant.
 		minResultsThreshold := 3
 		if len(entryPoints) < minResultsThreshold && len(intent.Keywords) > 1 {
-			for _, kw := range intent.Keywords {
+			for _, kw := range intent.Keywords[:min(len(intent.Keywords), 5)] {
 				// Skip short keywords that are likely noise
 				if len(kw) < 3 {
 					continue
@@ -563,7 +569,7 @@ func (sc *SmartContext) findEntryPoints(intent *Intent) ([]*EntryPoint, error) {
 					continue
 				}
 				for _, r := range kwResults {
-					if seenIDs[r.Entity.ID] {
+					if sc.options.Overlay.replaced(r.Entity.FilePath) || seenIDs[r.Entity.ID] {
 						continue
 					}
 					seenIDs[r.Entity.ID] = true
@@ -769,7 +775,7 @@ func (sc *SmartContext) findSemanticEntryPoints(taskDescription string) ([]*Entr
 	for _, r := range results {
 		// Get entity details
 		entity, err := sc.store.GetEntity(r.EntityID)
-		if err != nil || entity == nil {
+		if err != nil || entity == nil || sc.options.Overlay.replaced(entity.FilePath) {
 			continue
 		}
 
@@ -853,7 +859,7 @@ func (sc *SmartContext) traceFlow(entryPoints []*EntryPoint, intent *Intent) ([]
 
 	// Initialize queue with successors and predecessors of entry points
 	for _, ep := range entryPoints {
-		if ep.Entity == nil {
+		if ep.Entity == nil || !seenIDs[ep.ID] {
 			continue
 		}
 
@@ -874,8 +880,13 @@ func (sc *SmartContext) traceFlow(entryPoints []*EntryPoint, intent *Intent) ([]
 		}
 	}
 
+	// Untagged projects need one existence check instead of a query per hop.
+	var tagsChecked, hasTags bool
 	// Process queue
 	for len(queue) > 0 && tokensUsed < sc.options.Budget {
+		if sc.options.Budget-tokensUsed < 50 {
+			break
+		}
 		item := queue[0]
 		queue = queue[1:]
 
@@ -886,10 +897,13 @@ func (sc *SmartContext) traceFlow(entryPoints []*EntryPoint, intent *Intent) ([]
 		if item.hop > sc.options.Depth {
 			continue
 		}
+		// In breadth-first order a later visit cannot have a shorter path
+		// or more remaining budget, even for rejected and stale entities.
+		seenIDs[item.entityID] = true
 
 		// Get entity
 		entity, err := sc.store.GetEntity(item.entityID)
-		if err != nil || entity == nil {
+		if err != nil || entity == nil || sc.options.Overlay.replaced(entity.FilePath) {
 			continue
 		}
 
@@ -921,7 +935,6 @@ func (sc *SmartContext) traceFlow(entryPoints []*EntryPoint, intent *Intent) ([]
 			continue
 		}
 
-		seenIDs[item.entityID] = true
 		tokensUsed += tokens
 
 		// Calculate relevance based on distance and importance
@@ -931,13 +944,17 @@ func (sc *SmartContext) traceFlow(entryPoints []*EntryPoint, intent *Intent) ([]
 		}
 
 		// Boost entities based on their tags
-		entityTags, _ := sc.store.GetTags(item.entityID)
-		for _, t := range entityTags {
-			tagLower := strings.ToLower(t.Tag)
-			if boost, hasBoost := boostTags[tagLower]; hasBoost {
-				relevance *= boost
-				break // Apply only the highest boost (tags are sorted, so first match wins)
+		if !tagsChecked {
+			n, err := sc.store.CountTags()
+			hasTags, tagsChecked = err != nil || n > 0, true
+		}
+		if hasTags {
+			entityTags, _ := sc.store.GetTags(item.entityID)
+			boost := 1.0
+			for _, t := range entityTags {
+				boost = max(boost, boostTags[strings.ToLower(t.Tag)])
 			}
+			relevance *= boost
 		}
 
 		// Boost entities that match identifier-like keywords (strong boost for names)

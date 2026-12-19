@@ -61,10 +61,47 @@ FIXTURES = {
 }
 
 
+def profile(binary, project, run, tasks):
+    """Time a fixed workload on the disposable checkout only."""
+    def timed(*args):
+        start = time.perf_counter()
+        result = run(*args)
+        return result, (time.perf_counter() - start) * 1000
+
+    def report(label, values):
+        print(label, "runs", len(values), "median ms", round(statistics.median(values)),
+              "max ms", round(max(values)))
+
+    report("startup", [timed("--for-agents")[1] for _ in range(10)])
+    prompts = (list(tasks) * 2)[:30]
+    report("fresh process", [timed(q, "--budget", "1200")[1] for q in prompts])
+    requests = [json.dumps({"tool": "cx_context", "args": {
+        "smart": q, "compact": True, "budget": 1200}}) for q in prompts]
+    start = time.perf_counter()
+    raw = subprocess.check_output([binary, "call", "--pipe"], cwd=project,
+                                  input=("\n".join(requests) + "\n").encode(), timeout=120)
+    elapsed = time.perf_counter() - start
+    replies = [json.loads(line)["result"] for line in raw.splitlines()]
+    if len(replies) != len(prompts) or any(r["freshness"] != "current" for r in replies):
+        raise RuntimeError("incomplete pipe batch")
+    print("pipe mean ms per request", round(1000 * elapsed / len(prompts)))
+    source = project / "internal/cmd/session.go"
+    before = source.read_bytes()
+    timings = []
+    for i in range(5):
+        source.write_bytes(before + f"\n// profile {i}\n".encode())
+        refresh, ms = timed("refresh")
+        if refresh["files"] != 1:
+            raise RuntimeError(refresh)
+        timings.append(ms)
+    report("one file refresh", timings)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("binary", type=Path)
-    parser.add_argument("--minimum", type=float, default=0.90)
+    parser.add_argument("--minimum", type=float, default=0.95)
+    parser.add_argument("--profile", action="store_true")
     options = parser.parse_args()
     binary = options.binary.resolve(strict=True)
     src = Path(__file__).resolve().parents[1]
@@ -108,6 +145,8 @@ def main():
                 hits += int(target in paths)
                 if paths[:1] != [target]:
                     print("top3" if target in paths else "miss", task, target, paths)
+            if name == "cortex" and options.profile:
+                profile(binary, project, run, tasks)
             print(f"cumulative top1={first}/{total} top3={hits}/{total}")
     print(f"median={statistics.median(timings):.0f}ms max={max(timings):.0f}ms")
     return int(hits / total < options.minimum)

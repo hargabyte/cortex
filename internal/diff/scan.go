@@ -16,15 +16,21 @@ import (
 )
 
 type ScanChange struct {
-	Path   string `json:"path"`
-	Status string `json:"status"`
-	Before string `json:"before,omitempty"`
-	After  string `json:"after,omitempty"`
+	Path   string `json:"path" yaml:"path"`
+	Status string `json:"status" yaml:"status"`
+	Before string `json:"before,omitempty" yaml:"before,omitempty"`
+	After  string `json:"after,omitempty" yaml:"after,omitempty"`
 }
 
 // CompareScan compares the filesystem with the last scan, independently of Git.
 // A non-nil selection checks only the files in an impact analysis.
 func CompareScan(root string, db *store.Store, filter string, selection map[string]bool, detailed bool) ([]ScanChange, int, error) {
+	return CompareSources(root, db, filter, selection, detailed, nil)
+}
+
+// CompareSources supplies the exact bytes that produced the diff. A reader
+// can inspect a pending edit without another stat/read or a second snapshot.
+func CompareSources(root string, db *store.Store, filter string, selection map[string]bool, detailed bool, changed func(string, []byte)) ([]ScanChange, int, error) {
 	entries, err := db.GetAllFileEntries()
 	if err != nil {
 		return nil, 0, err
@@ -95,7 +101,12 @@ func CompareScan(root string, db *store.Store, filter string, selection map[stri
 	}
 	defer dir.Close()
 	changes := []ScanChange{}
+	ordered := make([]string, 0, len(paths))
 	for path := range paths {
+		ordered = append(ordered, path)
+	}
+	sort.Strings(ordered)
+	for _, path := range ordered {
 		prev, known := hashes[path]
 		c := ScanChange{Path: path, Before: prev}
 		content, err := dir.ReadFile(path)
@@ -108,6 +119,9 @@ func CompareScan(root string, db *store.Store, filter string, selection map[stri
 			if known && prev == c.After {
 				continue
 			}
+			if changed != nil {
+				changed(path, content)
+			}
 			c.Status = "modified"
 			if !known {
 				c.Status = "added"
@@ -119,6 +133,5 @@ func CompareScan(root string, db *store.Store, filter string, selection map[stri
 		}
 		changes = append(changes, c)
 	}
-	sort.Slice(changes, func(i, j int) bool { return changes[i].Path < changes[j].Path })
 	return changes, len(paths), nil
 }

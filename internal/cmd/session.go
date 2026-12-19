@@ -76,7 +76,7 @@ func runSessionRecovery(cmd *cobra.Command) error {
 			info.Next = []string{"cx --for <path>", "cx check <path>", "cx --since <tag>", "cx refresh", "cx call --list"}
 			info.Freshness, info.ChangedFiles = scan.FreshnessHint(root, 70*time.Millisecond)
 			if info.Freshness == "stale" {
-				info.Start = "cx check --all"
+				info.Start = "cx changes"
 				info.Next = []string{"cx refresh", `cx "<task>"`, "cx --for <path>"}
 			}
 			if name, err := bookmarkPath(root); err == nil {

@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 
 	"gopkg.in/yaml.v3"
 )
@@ -119,7 +121,7 @@ func FindConfigDir(startDir string) (string, error) {
 	currentDir := absDir
 	for {
 		// A user-wide .cx directory is not a fallback index for unrelated projects.
-		if currentDir == home && currentDir != absDir {
+		if homeBoundary(currentDir, absDir, home) {
 			return "", ErrConfigNotFound
 		}
 		configDir := filepath.Join(currentDir, ConfigDirName)
@@ -148,8 +150,8 @@ func FindConfigDir(startDir string) (string, error) {
 	}
 }
 
-// IndexRoot respects an existing project index, including a nested one
-// inside a monorepo. Otherwise choose the root for an initial scan.
+// IndexRoot selects the project for a working directory, respecting nested
+// indexes in a monorepo. Otherwise choose the root for an initial scan.
 func IndexRoot(start string) (string, error) {
 	dir, err := FindConfigDir(start)
 	if err == nil {
@@ -159,6 +161,14 @@ func IndexRoot(start string) (string, error) {
 		return "", err
 	}
 	return ProjectRoot(start)
+}
+
+func homeBoundary(dir, start, home string) bool {
+	if dir == start || home == "" {
+		return false
+	}
+	home = filepath.Clean(home)
+	return dir == home || runtime.GOOS == "windows" && strings.EqualFold(dir, home)
 }
 
 // ProjectRoot chooses where to put a new index. For a subtree outside Git
@@ -174,7 +184,11 @@ func ProjectRoot(start string) (string, error) {
 		start = filepath.Dir(start)
 	}
 	var module string
+	home, _ := os.UserHomeDir()
 	for dir := start; ; dir = filepath.Dir(dir) {
+		if homeBoundary(dir, start, home) {
+			break
+		}
 		if module == "" {
 			for _, manifest := range []string{"go.mod", "Cargo.toml", "pyproject.toml", "package.json", "pom.xml", "build.gradle"} {
 				if info, err := os.Stat(filepath.Join(dir, manifest)); err == nil && info.Mode().IsRegular() {

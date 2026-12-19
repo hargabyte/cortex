@@ -46,7 +46,10 @@ jobs:
         run: go build -v ./cmd/cx
 
       - name: Check task search across Go, TypeScript and Python
-        run: python3 scripts/eval-search.py ./cx
+        run: python3 scripts/eval-search.py ./cx --minimum 0.95
+
+      - name: Check conversational and multilingual search
+        run: python3 scripts/eval-workflows.py ./cx
 
   lint:
     runs-on: ubuntu-latest

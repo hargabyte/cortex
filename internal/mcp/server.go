@@ -283,6 +283,8 @@ var toolSchemaRegistry = map[string]ToolSchema{
 		Parameters: []ParameterSchema{
 			{Name: "file", Type: "string", Description: "Filter to specific file or directory path"},
 			{Name: "detailed", Type: "boolean", Description: "Include before and after file hashes"},
+			{Name: "offset", Type: "number", Description: "Continue from next_offset while files are unchanged"},
+			{Name: "max_bytes", Type: "number", Description: "Maximum response bytes (4096 default, 65536 maximum)"},
 		},
 	},
 	"cx_impact": {
@@ -457,9 +459,7 @@ func (s *Server) CallTool(name string, args map[string]interface{}) (string, err
 
 	switch name {
 	case "cx_diff":
-		file, _ := args["file"].(string)
-		detailed, _ := args["detailed"].(bool)
-		return s.executeDiff(file, detailed)
+		return s.executeDiff(args)
 
 	case "cx_impact":
 		target, _ := args["target"].(string)
@@ -477,7 +477,7 @@ func (s *Server) CallTool(name string, args map[string]interface{}) (string, err
 		return s.executeImpact(target, depth, threshold)
 
 	case "cx_context":
-		return s.contextArgs(args, false)
+		return s.contextArgs(args, s.readOnly)
 	case "cx_show":
 		name, _ := args["name"].(string)
 		if name == "" {
@@ -618,6 +618,8 @@ func (s *Server) registerDiffTool() error {
 		mcp.WithString("file",
 			mcp.Description("Filter to specific file or directory path"),
 		),
+		mcp.WithNumber("offset", mcp.Description("Continue from next_offset while files are unchanged")),
+		mcp.WithNumber("max_bytes", mcp.Description("Maximum response bytes (4096 default, 65536 maximum)")),
 		mcp.WithBoolean("detailed",
 			mcp.Description("Include before and after file hashes"),
 		),
@@ -775,11 +777,7 @@ func (s *Server) registerMapTool() error {
 
 func (s *Server) handleDiff(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 
-	args := req.GetArguments()
-	file, _ := args["file"].(string)
-	detailed, _ := args["detailed"].(bool)
-
-	result, err := s.executeDiff(file, detailed)
+	result, err := s.executeDiff(req.GetArguments())
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
@@ -926,16 +924,29 @@ func (s *Server) handleMap(ctx context.Context, req mcp.CallToolRequest) (*mcp.C
 
 // Execution functions (implementations)
 
-func (s *Server) executeDiff(file string, detailed bool) (string, error) {
-	changes, count, err := diff.CompareScan(s.projectRoot, s.store, file, nil, detailed)
+func (s *Server) executeDiff(args map[string]any) (string, error) {
+	var opts diff.PageOptions
+	for key, dest := range map[string]*int{"offset": &opts.Offset, "max_bytes": &opts.MaxBytes} {
+		if v, ok := args[key]; ok {
+			n, ok := v.(float64)
+			if !ok || n < 0 || float64(int(n)) != n {
+				return "", fmt.Errorf("invalid %s", key)
+			}
+			*dest = int(n)
+		}
+	}
+	// Keep even explicit MCP requests bounded. Full diffs are CLI-only.
+	if opts.MaxBytes > 65536 {
+		return "", fmt.Errorf("max_bytes cannot exceed 65536; use cx changes --full locally")
+	}
+	file, _ := args["file"].(string)
+	detailed, _ := args["detailed"].(bool)
+	changes, n, err := diff.CompareScan(s.projectRoot, s.store, file, nil, detailed)
 	if err != nil {
 		return "", err
 	}
-	status := "no changes detected since last scan"
-	if len(changes) > 0 {
-		status = "changes detected since last scan"
-	}
-	return toJSON(map[string]any{"status": status, "summary": map[string]int{"files_scanned": count, "files_changed": len(changes)}, "changes": changes})
+	data, err := diff.EncodeChanges(changes, n, opts, "json")
+	return strings.TrimSuffix(string(data), "\n"), err
 }
 
 func (s *Server) executeImpact(target string, depth int, threshold float64) (string, error) {
@@ -1047,7 +1058,14 @@ func (s *Server) contextArgs(args map[string]any, compact bool) (string, error) 
 			return toJSON(map[string]any{"root": s.projectRoot, "index": "missing", "start": "Run cx scan in this project."})
 		}
 		freshness, changed := scan.FreshnessHint(s.projectRoot, 70*time.Millisecond)
-		return toJSON(map[string]any{"root": s.projectRoot, "index": "present", "freshness": freshness, "changed_files": changed, "start": "Pass smart with your task, target with a file or since with a scan tag."})
+		start := "Pass smart with your task, target with a file or since with a scan tag."
+		if freshness == "stale" {
+			start = "Review pending files with cx changes. Pass smart to preview a task."
+			if s.tools["cx_diff"] {
+				start = "Review pending files with cx_diff. Pass smart to preview a task."
+			}
+		}
+		return toJSON(map[string]any{"root": s.projectRoot, "index": "present", "freshness": freshness, "changed_files": changed, "start": start})
 	}
 	task, _ := args["smart"].(string)
 	target, _ := args["target"].(string)
@@ -1065,6 +1083,9 @@ func (s *Server) contextArgs(args map[string]any, compact bool) (string, error) 
 			}
 			*p = int(n)
 		}
+	}
+	if s.readOnly && (!compact || req.MaxBytes > 65536 || req.Depth > 8 || req.Budget > 32000) {
+		return "", fmt.Errorf("read-only context requires compact results, max_bytes <= 65536, depth <= 8 and budget <= 32000")
 	}
 	if task != "" && target != "" {
 		return "", fmt.Errorf("choose smart or target")

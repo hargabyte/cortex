@@ -29,6 +29,8 @@ var modelFiles = []modelFile{
 	{"onnx/model.onnx", 90405214, "6fd5d72fe4589f189f8ebc006442dbb529bb7ce38f8082112682524616046452"},
 }
 
+// ensureModel downloads and verifies the local embedding model for semantic
+// search, reusing cached files for offline queries.
 func ensureModel(cache string) (string, error) {
 	dir := filepath.Join(cache, strings.ReplaceAll(DefaultModel, "/", "_"))
 	if os.Getenv("CX_MCP_CHILD") == "1" {

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 
@@ -18,6 +19,7 @@ import (
 )
 
 type Request struct {
+	PreviousFiles                   []string
 	Task, Target, Since             string
 	Budget, Depth, MaxBytes, Offset int
 }
@@ -28,12 +30,14 @@ type Match struct {
 	Name       string `json:"name" yaml:"name"`
 	Location   string `json:"location" yaml:"location"`
 	Reason     string `json:"reason" yaml:"reason"`
-	ID         string `json:"id" yaml:"id"`
+	ID         string `json:"id,omitempty" yaml:"id,omitempty"`
 	Callers    int    `json:"callers,omitempty" yaml:"callers,omitempty"`
 	entity     *store.Entity
 }
 
 type Brief struct {
+	Dependents   []string          `json:"direct_dependents,omitempty" yaml:"direct_dependents,omitempty"`
+	Companions   []scan.Companion  `json:"often_changed_with,omitempty" yaml:"often_changed_with,omitempty"`
 	Tests        []string          `json:"suggested_tests,omitempty" yaml:"suggested_tests,omitempty"`
 	Revision     string            `json:"revision" yaml:"revision"`
 	Freshness    string            `json:"freshness" yaml:"freshness"`
@@ -50,6 +54,26 @@ type Brief struct {
 	Estimated    int               `json:"estimated_entity_tokens,omitempty" yaml:"estimated_entity_tokens,omitempty"`
 }
 
+// FocusFiles keeps changes to a former result visible on resume even if a
+// rename made the original task text stop matching. No source text is saved.
+func (b *Brief) FocusFiles() []string {
+	var paths []string
+	for _, m := range b.Matches {
+		if m.entity != nil && !slices.Contains(paths, m.entity.FilePath) {
+			paths = append(paths, m.entity.FilePath)
+		}
+		if len(paths) == 3 {
+			break
+		}
+	}
+	for _, loc := range b.Tests {
+		if i := strings.LastIndexByte(loc, ':'); i > 0 && !slices.Contains(paths, loc[:i]) {
+			paths = append(paths, loc[:i])
+		}
+	}
+	return paths
+}
+
 // BuildBrief separates unscanned edits from changes between two committed
 // scans. Files and symbols always refer to the selected project and branch.
 func BuildBrief(db *store.Store, g *graph.Graph, req Request) (*Brief, error) {
@@ -64,7 +88,12 @@ func BuildBrief(db *store.Store, g *graph.Graph, req Request) (*Brief, error) {
 		return nil, err
 	}
 	root := filepath.Dir(filepath.Dir(db.Path()))
-	drift, _, err := diff.CompareScan(root, db, "", nil, false)
+	view := workingFiles(root, req.Target)
+	var inspect func(string, []byte)
+	if req.Task != "" || req.Target != "" {
+		inspect = view.inspect
+	}
+	drift, _, err := diff.CompareSources(root, db, "", nil, false, inspect)
 	if err != nil {
 		return nil, err
 	}
@@ -75,6 +104,9 @@ func BuildBrief(db *store.Store, g *graph.Graph, req Request) (*Brief, error) {
 	pending := map[string]string{}
 	for _, change := range drift {
 		pending[change.Path] = change.Status
+		if change.Status == "removed" {
+			view.replacedFiles[change.Path] = true
+		}
 	}
 	seen := map[string]bool{}
 	add := func(e *store.Entity, reason string, cost int) {
@@ -96,14 +128,19 @@ func BuildBrief(db *store.Store, g *graph.Graph, req Request) (*Brief, error) {
 				confidence = "low"
 			}
 		}
-		if pending[e.FilePath] != "" {
+		id := e.ID
+		if view.replaced(e.FilePath) {
+			id = ""
+			reason = "live source: " + reason
+		} else if pending[e.FilePath] != "" {
 			confidence = "low"
+			reason = "last scan: " + reason
 		}
-		b.Matches = append(b.Matches, Match{Name: e.Name, Location: formatLocation(e), Reason: reason, ID: e.ID, Callers: g.InDegree(e.ID), entity: e, Confidence: confidence, Pending: pending[e.FilePath]})
+		b.Matches = append(b.Matches, Match{Name: e.Name, Location: formatLocation(e), Reason: reason, ID: id, Callers: g.InDegree(e.ID), entity: e, Confidence: confidence, Pending: pending[e.FilePath]})
 	}
 	switch {
 	case req.Task != "":
-		sc := NewSmartContext(db, g, SmartContextOptions{TaskDescription: req.Task, Budget: req.Budget, Depth: req.Depth, Pending: pending})
+		sc := NewSmartContext(db, g, SmartContextOptions{TaskDescription: req.Task, Budget: req.Budget, Depth: req.Depth, Pending: pending, Overlay: view})
 		defer sc.Close()
 		result, err := sc.Assemble()
 		if err != nil {
@@ -120,7 +157,7 @@ func BuildBrief(db *store.Store, g *graph.Graph, req Request) (*Brief, error) {
 			add(e.Entity, e.Reason, e.Tokens)
 		}
 	case req.Target != "":
-		entities, err := ResolveForTarget(db, req.Target)
+		entities, err := view.resolve(db, req.Target)
 		if err != nil && (req.Since == "" || (!errors.Is(err, ErrNoTarget) && !errors.Is(err, ErrNoSymbol))) {
 			return nil, err
 		}
@@ -156,20 +193,26 @@ func BuildBrief(db *store.Store, g *graph.Graph, req Request) (*Brief, error) {
 					if err != nil {
 						return nil, err
 					}
-					if related != nil && related.Status == "active" {
+					if related != nil && related.Status == "active" && !view.replaced(related.FilePath) {
 						add(related, edge.reason, estimateTokens(related, false))
 					}
 				}
 			}
 		}
 	}
+	b.Warnings = append(b.Warnings, view.warnings()...)
 	if len(b.Matches) > 0 {
 		top := b.Matches[0]
 		if top.Pending == "" {
 			b.Next = NextActions(top.entity)
-			b.Tests = suggestTests(db, g, top.entity, pending)
+			b.Tests, b.Dependents = neighborhood(db, g, top.entity, pending)
+			b.Companions = scan.Companions(filepath.Dir(db.Path()), revision, top.entity.FilePath, pending)
 		} else {
-			b.Warnings = append(b.Warnings, "Top location is from the previous scan. Review edits before cx refresh.")
+			if top.ID == "" {
+				b.Warnings = append(b.Warnings, "Live location. Callers and impact need a refresh after review.")
+			} else {
+				b.Warnings = append(b.Warnings, "Previous scan location. Verify against source before acting.")
+			}
 			b.Next = nil
 		}
 	}
@@ -181,7 +224,7 @@ func BuildBrief(db *store.Store, g *graph.Graph, req Request) (*Brief, error) {
 		b.Since = history.Since
 		terms := ExtractIntent(req.Task).Keywords
 		for _, c := range history.Changes {
-			relevant := req.Task == "" && req.Target == "" || seen[c.NewID] || seen[c.OldID]
+			relevant := req.Task == "" && req.Target == "" || seen[c.NewID] || seen[c.OldID] || slices.Contains(req.PreviousFiles, c.File)
 			if req.Target != "" {
 				target := strings.TrimPrefix(filepath.ToSlash(req.Target), "./")
 				relevant = relevant || c.Name == target || c.File == target || strings.HasPrefix(c.File, strings.TrimSuffix(target, "/")+"/")
@@ -203,8 +246,8 @@ func BuildBrief(db *store.Store, g *graph.Graph, req Request) (*Brief, error) {
 	return b, nil
 }
 
-// Encode measures the complete wire representation including metadata and
-// terminal newline. Offset pages traverse changes, matches and worktree
+// Encode applies the byte limit to the entire response including metadata
+// and terminal newline. Offset paging traverses changes, matches and worktree
 // entries in that order. Never slice encoded UTF-8 or return half a record.
 func (b Brief) Encode(req Request, format string) ([]byte, error) {
 	limit := req.MaxBytes
@@ -233,6 +276,8 @@ func (b Brief) Encode(req Request, format string) ([]byte, error) {
 		page.Matches = b.Matches[a:z]
 		if a > 0 || len(page.Matches) == 0 || !actions {
 			page.Tests = nil
+			page.Dependents = nil
+			page.Companions = nil
 		}
 		if len(b.Matches) > 0 {
 			if len(page.Matches) == 0 {

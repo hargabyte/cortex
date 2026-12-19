@@ -37,6 +37,7 @@ var rootCmd = &cobra.Command{
   cx --for auth.go            Inspect a file and its neighbors
   cx --since v1               Review changes since a scan tag
   cx check auth.go            Check impact before editing
+  cx changes                  Compare files to the index, including untracked edits
   cx refresh                  Index changed files
 
 Use cx --ui for a scripted conversation. For structured access use

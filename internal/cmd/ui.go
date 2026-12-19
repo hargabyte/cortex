@@ -224,6 +224,12 @@ func (p *prompt) call(a output.Action) error {
 		for _, m := range b.Matches {
 			fmt.Fprintf(p.out, "  %-24s %s   %s (%s)\n", safeLine(m.Name), safeLine(m.Location), safeLine(m.Reason), safeLine(m.Confidence))
 		}
+		for _, dependent := range b.Dependents {
+			fmt.Fprintln(p.out, "    depends on this", safeLine(dependent))
+		}
+		for _, c := range b.Companions {
+			fmt.Fprintf(p.out, "    changed together in %d scans  %s\n", c.Scans, safeLine(c.File))
+		}
 		for _, test := range b.Tests {
 			fmt.Fprintln(p.out, "    test", safeLine(test))
 		}

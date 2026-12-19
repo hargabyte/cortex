@@ -14,7 +14,7 @@ type Graph struct {
 
 // BuildFromStore loads the dependency graph from the store.
 func BuildFromStore(s *store.Store) (*Graph, error) {
-	deps, err := s.GetAllDependencies()
+	rows, err := s.DB().Query("SELECT from_id, to_id, dep_type FROM dependencies")
 	if err != nil {
 		return nil, err
 	}
@@ -24,7 +24,12 @@ func BuildFromStore(s *store.Store) (*Graph, error) {
 		ReverseEdges: make(map[string][]string),
 	}
 
-	for _, dep := range deps {
+	defer rows.Close()
+	for rows.Next() {
+		var dep store.Dependency
+		if err := rows.Scan(&dep.FromID, &dep.ToID, &dep.DepType); err != nil {
+			return nil, err
+		}
 		if !isCodeDependency(dep.DepType) {
 			continue
 		}
@@ -48,7 +53,7 @@ func BuildFromStore(s *store.Store) (*Graph, error) {
 		g.ReverseEdges[dep.ToID] = append(g.ReverseEdges[dep.ToID], dep.FromID)
 	}
 
-	return g, nil
+	return g, rows.Err()
 }
 
 // isCodeDependency returns true if the dependency type represents a code relationship

@@ -32,7 +32,8 @@ func saveHint(dir string, files map[string]stamp) {
 	}
 }
 
-// FreshnessHint never treats a missing, truncated or over-budget walk as current.
+// FreshnessHint checks the index at startup for added, modified or deleted
+// source files. A missing, truncated or over-budget walk never means current.
 func FreshnessHint(root string, budget time.Duration) (string, int) {
 	deadline := time.Now().Add(budget)
 	path := filepath.Join(root, config.ConfigDirName, manifestName)

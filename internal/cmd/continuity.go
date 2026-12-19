@@ -16,9 +16,10 @@ import (
 // Only an explicit --remember persists task text. Keep it outside the
 // checkout so it can't accidentally enter a commit or be supplied by a clone.
 type savedTask struct {
-	Task     string `json:"task,omitempty"`
-	Target   string `json:"target,omitempty"`
-	Revision string `json:"revision"`
+	Files    []string `json:"files,omitempty"`
+	Task     string   `json:"task,omitempty"`
+	Target   string   `json:"target,omitempty"`
+	Revision string   `json:"revision"`
 }
 
 func bookmarkPath(root string) (string, error) {
@@ -75,7 +76,7 @@ func resumeTask(cmd *cobra.Command, forget bool) error {
 	if len(data) > 16384 || json.Unmarshal(data, &task) != nil || (task.Task == "") == (task.Target == "") || len(task.Revision) != store.DoltHashLength || !store.IsValidRef(task.Revision) {
 		return fmt.Errorf("invalid saved task, use cx --forget")
 	}
-	return queryBrief(cmd, task.Task, task.Target, task.Revision)
+	return queryBrief(cmd, task.Task, task.Target, task.Revision, task.Files...)
 }
 
 func handleContinuity(cmd *cobra.Command, args []string) (bool, error) {
