@@ -13,6 +13,18 @@ permissions:
   contents: write
 
 jobs:
+  test:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Test release with the race detector
+        run: go test -race ./...
+
   build:
     strategy:
       fail-fast: false
@@ -90,7 +102,7 @@ jobs:
             ${{ matrix.artifact }}.sha256
 
   release:
-    needs: build
+    needs: [test, build]
     runs-on: ubuntu-latest
 
     steps:

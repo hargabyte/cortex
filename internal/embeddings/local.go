@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"sync"
 
+	"github.com/gomlx/gomlx/backends"
+	"github.com/gomlx/gomlx/backends/simplego"
 	"github.com/knights-analytics/hugot"
 	"github.com/knights-analytics/hugot/pipelines"
 )
@@ -19,6 +21,20 @@ const (
 	// EmbeddingDimensions is the output dimension of all-MiniLM-L6-v2.
 	EmbeddingDimensions = 384
 )
+
+func init() {
+	// Hugot v0.6.1 explicitly requests the "go" backend, bypassing
+	// GOMLX_BACKEND. GoMLX v0.26.0 races when parallel graph nodes
+	// reuse buffers within one inference. Select sequential node scheduling
+	// at registration time, before any sessions start. Individual matrix
+	// operations can still use the backend's worker pool.
+	backends.Register(simplego.BackendName, func(config string) (backends.Backend, error) {
+		if config == "" {
+			config = "ops_sequential"
+		}
+		return simplego.New(config)
+	})
+}
 
 // HugotEmbedder implements Embedder using the Hugot library with pure Go inference.
 type HugotEmbedder struct {

@@ -2,6 +2,7 @@ package embeddings
 
 import (
 	"context"
+	"math"
 	"testing"
 )
 
@@ -36,6 +37,19 @@ func TestHugotEmbedder(t *testing.T) {
 	}
 	if nonZero < len(embedding)/2 {
 		t.Errorf("Embed() too many zero values: %d/%d non-zero", nonZero, len(embedding))
+	}
+
+	// Reuse the graph and its buffers. The race detector also checks
+	// for unsafe concurrent reads and writes inside each inference.
+	first := append([]float32(nil), embedding...)
+	again, err := embedder.Embed(ctx, text)
+	if err != nil || len(again) != len(first) {
+		t.Fatalf("repeat inference: %d dimensions, %v", len(again), err)
+	}
+	for i, value := range first {
+		if delta := math.Abs(float64(value) - float64(again[i])); math.IsNaN(delta) || delta > 1e-5 {
+			t.Fatalf("inconsistent embedding at %d: %g vs %g", i, value, again[i])
+		}
 	}
 
 	t.Logf("Embedding dimensions: %d, non-zero values: %d", len(embedding), nonZero)
