@@ -37,6 +37,8 @@ func edits(dir, rev string) editWindow {
 	return w
 }
 
+// recordEdits learns which files change together. Ignore large patches to
+// avoid counting mechanical edits as relationships.
 func recordEdits(dir, before, after string, indexed []*store.FileIndex, u store.ScanUpdate) {
 	old := make(map[string]string, len(indexed))
 	for _, f := range indexed {

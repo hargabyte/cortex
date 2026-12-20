@@ -201,13 +201,19 @@ func TestIncrementalRelinksOnlyPotentialGoCallers(t *testing.T) {
 	}
 	p.write("auth.go", "\n"+login)
 	v = scanReport(t, p, "refresh")
-	if v.Files != 2 || v.Skipped != 1 {
+	// Moving the definition preserves the edge and no longer reparses its caller.
+	if v.Files != 1 || v.Skipped != 2 || v.Archived != 0 || v.Added != 0 {
 		t.Fatal(v)
 	}
 	got := p.call("show", `{"name":"BeforeLogin"}`)
 	id := p.call("show", `{"name":"Login"}`)["id"]
 	if got["calls"].([]any)[0] != id {
 		t.Fatal(got, id)
+	}
+	p.write("auth.go", strings.Replace(login, "Login", "SignIn", 1))
+	v = scanReport(t, p, "refresh")
+	if v.Files != 2 || v.Skipped != 1 || v.Archived != 1 || p.call("show", `{"name":"BeforeLogin"}`)["calls"] != nil {
+		t.Fatal(v)
 	}
 }
 

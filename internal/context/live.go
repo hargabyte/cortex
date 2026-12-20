@@ -34,6 +34,9 @@ func (v *workingView) rows() []*store.Entity {
 	}
 	return v.entities
 }
+
+// inspect parses incomplete working edits conservatively. On a parse error
+// fall back to the previous scan and keep a warning for the caller.
 func (v *workingView) inspect(file string, source []byte) {
 	// Reserve space for a specific target even in a large refactor.
 	if len(source) > 1<<20 || ((v.count >= 32 || v.bytes+len(source) > 2<<20) && file != v.target) {

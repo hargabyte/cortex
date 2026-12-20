@@ -48,6 +48,9 @@ jobs:
       - name: Check task search across Go, TypeScript and Python
         run: python3 scripts/eval-search.py ./cx --minimum 0.95
 
+      - name: Validate session evaluation
+        run: python3 scripts/test_eval_sessions.py
+
       - name: Check conversational and multilingual search
         run: python3 scripts/eval-workflows.py ./cx
 

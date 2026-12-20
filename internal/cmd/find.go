@@ -568,7 +568,7 @@ func runSemanticFind(cmd *cobra.Command, storeDB *store.Store, query string, for
 	}
 
 	// Create embedder for query embedding
-	embedder, err := embeddings.NewLocalEmbedder()
+	embedder, err := embeddings.NewCachedEmbedder()
 	if err != nil {
 		return fmt.Errorf("semantic search unavailable: %w", err)
 	}

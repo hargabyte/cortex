@@ -46,6 +46,9 @@ func queryBrief(cmd *cobra.Command, task, target, since string, files ...string)
 	if err != nil {
 		return err
 	}
+	if forAgents {
+		b.Root = filepath.Dir(dir)
+	}
 	data, err := b.Encode(req, outputFormat)
 	if err != nil {
 		return err

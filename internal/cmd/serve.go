@@ -56,6 +56,7 @@ func init() {
 	}
 }
 
+// runServe prevents a child process from launching a nested MCP server.
 func runServe(cmd *cobra.Command, args []string) error {
 	// Handle --list-tools
 	if serveListTools {

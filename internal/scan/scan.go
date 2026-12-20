@@ -365,6 +365,7 @@ func (o Options) run(scanPath string, storeDB *store.Store, result *Summary) (ru
 	for _, e := range existing {
 		byID[e.ID] = e
 	}
+	identities := newIdentities(existing)
 	changed := make(map[string]bool)
 	seenFiles := make(map[string]bool)
 	definitions := make(map[string]bool)
@@ -375,8 +376,9 @@ func (o Options) run(scanPath string, storeDB *store.Store, result *Summary) (ru
 			continue
 		}
 		changed[fr.relPath] = true
+		identities.assign(&fr)
 		for _, entry := range fr.entities {
-			id := entry.Entity.GenerateEntityID()
+			id := identities.assigned[entry.Entity]
 			definitions[id] = true
 			if old := byID[id]; old == nil || old.Status != "active" || old.Receiver != entry.Entity.Receiver {
 				relinkNames[entry.Entity.Name] = true
@@ -402,8 +404,7 @@ func (o Options) run(scanPath string, storeDB *store.Store, result *Summary) (ru
 			relinkNames[old.Name] = true
 		}
 	}
-	// IDs include line numbers. Relink skipped callers on definition
-	// changes, but only rewrite edge sets that actually changed.
+	// Relink callers only when the available definitions change.
 	relink := len(relinkNames) > 0
 	partial := false
 	if relink {
@@ -443,6 +444,7 @@ func (o Options) run(scanPath string, storeDB *store.Store, result *Summary) (ru
 			if fresh == nil {
 				return fmt.Errorf("could not refresh callers in %s", fr.relPath)
 			}
+			identities.assign(fresh)
 			fileResults[i] = *fresh
 			if fresh.fileHash != fr.fileHash {
 				return fmt.Errorf("%s changed during scan, retry", fr.relPath)
@@ -479,6 +481,7 @@ func (o Options) run(scanPath string, storeDB *store.Store, result *Summary) (ru
 		for _, entry := range fr.entities {
 			entity := entry.Entity
 			cge := entity.ToCallGraphEntity()
+			cge.ID = identities.assigned[entity]
 			cge.Node = entry.Node
 			allEntities = append(allEntities, cge)
 			stats.entitiesTotal++
@@ -523,6 +526,7 @@ func (o Options) run(scanPath string, storeDB *store.Store, result *Summary) (ru
 		var fileEntities []extract.CallGraphEntity
 		for _, ewn := range fr.entities {
 			cge := ewn.Entity.ToCallGraphEntity()
+			cge.ID = identities.assigned[ewn.Entity]
 			cge.Node = ewn.Node
 			fileEntities = append(fileEntities, cge)
 		}
@@ -838,7 +842,7 @@ func scanEntity(e *extract.Entity, id string, old *store.Entity, stats *scanStat
 			status = "updated:restored"
 		case old.SigHash != row.SigHash || old.Receiver != row.Receiver:
 			status = "updated:sig"
-		case old.BodyHash != row.BodyHash || old.DocComment != row.DocComment || old.BodyText != row.BodyText || old.LineEnd == nil || *old.LineEnd != end:
+		case old.BodyHash != row.BodyHash || old.DocComment != row.DocComment || old.BodyText != row.BodyText || old.LineStart != row.LineStart || old.LineEnd == nil || *old.LineEnd != end:
 			status = "updated:body"
 		default:
 			stats.unchanged++

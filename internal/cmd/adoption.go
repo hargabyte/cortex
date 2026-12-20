@@ -18,7 +18,7 @@ import (
 	"github.com/spf13/cobra"
 )
 
-// Never send repository-controlled text (including paths and PRIME.md) to a
+// The startup hook never sends repository-controlled text (including paths and PRIME.md) to a
 // hook as developer instructions. This handler can't start a server or scan.
 func sessionHook(cmd *cobra.Command) error {
 	root, err := config.IndexRoot(".")
@@ -141,6 +141,9 @@ func runAgentDoctor(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("local MCP protocol: %w", err)
 	}
 	d["local_probe"] = "tools/list passed"
+	d["client_connection"] = "unknown (check the client tool list)"
+	d["client_query"] = "unverified (call cx_context in the client and compare its root)"
+	d["cli_ready"] = has
 	d["local_tools"] = srv.ListTools()
 	if usage := metrics.Usage(); usage != nil {
 		d["local_usage"] = usage

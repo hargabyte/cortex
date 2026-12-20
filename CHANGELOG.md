@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
+- Fixed Windows question handling and task arguments after `--for-agents`. Recognized questions can open caller traces, impact checks, test suggestions and saved tasks directly.
+- Preserved indexed declaration IDs across line moves and bounded concurrent file hashing to four workers.
+- Added uncertainty reporting, static call paths, test evidence and a 2,100-byte default for compact briefs. Semantic queries use cached models only.
+- Added local project notes with source change tracking through `cx remember`. The managed MCP tool list stays read-only.
+- Expanded evaluation with conversational questions, line moves and paired agent-session measurements.
+
 ## [0.10.0] - 2026-12-19
 
 - Added `cx changes` for Git-independent, paginated scan comparisons. Stale startup guidance now points to the right comparison.

@@ -390,7 +390,14 @@ func (e *Entity) formatFields() string {
 	return sb.String()
 }
 
-// GenerateEntityID creates a stable entity ID.
+// DeclarationID is independent of line placement. The scan reconciler
+// preserves old handles on updates and disambiguates repeated declarations.
+func (e *Entity) DeclarationID() string {
+	key := strings.Join([]string{e.File, string(e.Kind), e.Receiver, e.Name, e.SigHash}, "\x00")
+	return fmt.Sprintf("sa-%s-%s-%s", e.getTypeCode(), hashString(key)[:16], sanitizeName(e.Name))
+}
+
+// GenerateEntityID creates a position-specific ID for unindexed source.
 // Format: sa-<type>-<path-hash>-<line>-<name>
 //
 // Components:

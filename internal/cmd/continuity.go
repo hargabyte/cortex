@@ -22,6 +22,7 @@ type savedTask struct {
 	Revision string   `json:"revision"`
 }
 
+// bookmarkPath locates the saved query between sessions in the user cache.
 func bookmarkPath(root string) (string, error) {
 	cache, err := os.UserCacheDir()
 	if err != nil {
@@ -86,7 +87,7 @@ func handleContinuity(cmd *cobra.Command, args []string) (bool, error) {
 	if !resume && !forget && !remember {
 		return false, nil
 	}
-	if cxUI || forAgents || contextFull || cxSince != "" || contextDiff || contextStaged || cxMap || cxTrace != "" || cxBlame != "" {
+	if cxUI || contextFull || cxSince != "" || contextDiff || contextStaged || cxMap || cxTrace != "" || cxBlame != "" {
 		return true, fmt.Errorf("choose one compact task or resume operation")
 	}
 	if resume || forget {

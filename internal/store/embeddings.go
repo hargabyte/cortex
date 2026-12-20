@@ -220,8 +220,8 @@ func (s *Store) EmbeddingCount() (int, error) {
 	return count, err
 }
 
-// GetEmbeddingAt retrieves an embedding at a specific commit/ref using time travel queries.
-// Supports short commit hashes which are automatically resolved to full hashes.
+// GetEmbeddingAt reads an embedding at a previous revision, resolving
+// short commit hashes before the time travel query.
 func (s *Store) GetEmbeddingAt(entityID, ref string) (*EntityEmbedding, error) {
 	// Resolve short commit hashes to full hashes
 	resolvedRef, err := s.ResolveRef(ref)

@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/anthropics/cx/internal/config"
 	"github.com/anthropics/cx/internal/exclude"
@@ -28,7 +29,8 @@ func CompareScan(root string, db *store.Store, filter string, selection map[stri
 	return CompareSources(root, db, filter, selection, detailed, nil)
 }
 
-// CompareSources supplies the exact bytes that produced the diff. A reader
+// CompareSources compares source hashes with the previous scan, including
+// untracked files. It supplies the exact bytes that produced the diff. A reader
 // can inspect a pending edit without another stat/read or a second snapshot.
 func CompareSources(root string, db *store.Store, filter string, selection map[string]bool, detailed bool, changed func(string, []byte)) ([]ScanChange, int, error) {
 	entries, err := db.GetAllFileEntries()
@@ -106,21 +108,26 @@ func CompareSources(root string, db *store.Store, filter string, selection map[s
 		ordered = append(ordered, path)
 	}
 	sort.Strings(ordered)
-	for _, path := range ordered {
+	// Hash at most four files concurrently. Keep callback order stable and
+	// finish every worker before closing the root, including on read errors.
+	type checked struct {
+		change ScanChange
+		body   []byte
+		err    error
+	}
+	check := func(path string) checked {
 		prev, known := hashes[path]
 		c := ScanChange{Path: path, Before: prev}
 		content, err := dir.ReadFile(path)
-		if os.IsNotExist(err) {
+		switch {
+		case os.IsNotExist(err):
 			c.Status = "removed"
-		} else if err != nil {
-			return nil, 0, fmt.Errorf("check %s: %w", path, err)
-		} else {
+		case err != nil:
+			return checked{err: fmt.Errorf("check %s: %w", path, err)}
+		default:
 			c.After = extract.ComputeFileHash(content)
 			if known && prev == c.After {
-				continue
-			}
-			if changed != nil {
-				changed(path, content)
+				return checked{}
 			}
 			c.Status = "modified"
 			if !known {
@@ -128,10 +135,32 @@ func CompareSources(root string, db *store.Store, filter string, selection map[s
 			}
 		}
 		if !detailed {
-			c.Before = ""
-			c.After = ""
+			c.Before, c.After = "", ""
 		}
-		changes = append(changes, c)
+		return checked{change: c, body: content}
+	}
+	for len(ordered) > 0 {
+		var batch [4]checked
+		n := min(len(batch), len(ordered))
+		var workers sync.WaitGroup
+		for i := 1; i < n; i++ {
+			workers.Go(func() { batch[i] = check(ordered[i]) })
+		}
+		batch[0] = check(ordered[0])
+		workers.Wait()
+		for _, c := range batch[:n] {
+			if c.err != nil {
+				return nil, 0, c.err
+			}
+			if c.change.Status == "" {
+				continue
+			}
+			if changed != nil && c.change.Status != "removed" {
+				changed(c.change.Path, c.body)
+			}
+			changes = append(changes, c.change)
+		}
+		ordered = ordered[n:]
 	}
 	return changes, len(paths), nil
 }

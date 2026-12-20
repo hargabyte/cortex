@@ -224,6 +224,15 @@ func (p *prompt) call(a output.Action) error {
 		for _, m := range b.Matches {
 			fmt.Fprintf(p.out, "  %-24s %s   %s (%s)\n", safeLine(m.Name), safeLine(m.Location), safeLine(m.Reason), safeLine(m.Confidence))
 		}
+		for _, n := range b.Notes {
+			fmt.Fprintf(p.out, "    user note [%s] %s (%s)\n", safeLine(n.Status), safeLine(n.Text), safeLine(strings.Join(n.Files, ", ")))
+		}
+		if len(b.Path) > 0 {
+			fmt.Fprintln(p.out, "    static calls", safeLine(strings.Join(b.Path, " -> ")))
+		}
+		if b.TestBasis != "" {
+			fmt.Fprintln(p.out, "    test evidence", safeLine(b.TestBasis))
+		}
 		for _, dependent := range b.Dependents {
 			fmt.Fprintln(p.out, "    depends on this", safeLine(dependent))
 		}

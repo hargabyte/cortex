@@ -31,6 +31,11 @@ var concepts = func() map[string]string {
 		"serve server serving", "download downloads downloaded downloading", "task tasks",
 		"session sessions", "file files", "symbol symbols", "call calls calling", "user users",
 		"token tokens", "parseerror syntaxerror", "build builder", "validate validation validating",
+		"wildcard wildcards glob globs", "remember bookmark bookmarks remembered", "model models",
+		"embedding embeddings vector vectors", "previous earlier older prior historical", "revision revisions commit commits",
+		"patch patches edit edits", "query queries", "child subprocess", "instance process processes",
+		"expand expanded expansion", "launch launching spawn spawning", "hash hashes hashing",
+		"uninstall uninstalling removing", "continuation continue", "large bulk", "fallback incomplete invalid",
 		"permission permissions", "reserve reservation", "request requests", "index indexing indexed",
 	} {
 		words := strings.Fields(group)
@@ -72,7 +77,7 @@ func newSymbolQuery(intent *Intent) symbolQuery {
 	for _, term := range terms {
 		// Conversational filler should not dilute evidence from actual code terms.
 		switch term {
-		case "please", "decide", "decides", "belongs", "easier", "shown", "showing", "type", "allowing", "above", "when", "last", "existing", "fails", "wrong", "using", "used", "find", "code", "does", "work", "working", "want", "where", "make", "get", "should":
+		case "please", "decide", "decides", "belongs", "easier", "shown", "showing", "type", "allowing", "above", "when", "last", "existing", "failure", "failures", "fails", "wrong", "using", "used", "find", "code", "does", "work", "working", "want", "where", "make", "get", "should":
 			continue
 		}
 		if seen[term] {
@@ -212,6 +217,14 @@ func (q symbolQuery) documented(name, file, doc string) evidence {
 		m.score = min(7.8, max(m.score, score)+min(m.score, score)*0.25)
 	}
 	return m
+}
+
+func strongEvidence(points []*EntryPoint) bool {
+	if len(points) == 0 {
+		return false
+	}
+	p := points[0]
+	return p.Source == SourceExplicitMention || p.Reason == "symbol phrase" || p.Reason == "all terms in symbol" || p.Relevance >= 4.5
 }
 
 func (sc *SmartContext) symbolSeeds(intent *Intent) ([]*EntryPoint, error) {

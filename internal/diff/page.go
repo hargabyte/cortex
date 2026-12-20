@@ -29,7 +29,7 @@ type ChangePage struct {
 	NextOffset int          `json:"next_offset,omitempty" yaml:"next_offset,omitempty"`
 }
 
-// EncodeChanges counts the entire response including metadata and the newline.
+// EncodeChanges computes the next page offset for file changes and counts the entire response including metadata and the newline.
 // CompareScan sorts by relative path, so clients can continue an unchanged set.
 func EncodeChanges(changes []ScanChange, scanned int, opt PageOptions, format string) ([]byte, error) {
 	if opt.Offset < 0 || opt.Offset > len(changes) || opt.MaxBytes < 0 {

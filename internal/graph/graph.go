@@ -10,6 +10,8 @@ type Graph struct {
 	Edges map[string][]string
 	// Reverse adjacency: node -> list of nodes that depend on it
 	ReverseEdges map[string][]string
+	// Calls preserves the edge type for source-backed execution paths.
+	Calls map[string][]string
 }
 
 // BuildFromStore loads the dependency graph from the store.
@@ -22,6 +24,7 @@ func BuildFromStore(s *store.Store) (*Graph, error) {
 	g := &Graph{
 		Edges:        make(map[string][]string),
 		ReverseEdges: make(map[string][]string),
+		Calls:        make(map[string][]string),
 	}
 
 	defer rows.Close()
@@ -48,6 +51,9 @@ func BuildFromStore(s *store.Store) (*Graph, error) {
 			g.ReverseEdges[dep.ToID] = []string{}
 		}
 
+		if dep.DepType == "calls" {
+			g.Calls[dep.FromID] = append(g.Calls[dep.FromID], dep.ToID)
+		}
 		// Add forward and reverse edges
 		g.Edges[dep.FromID] = append(g.Edges[dep.FromID], dep.ToID)
 		g.ReverseEdges[dep.ToID] = append(g.ReverseEdges[dep.ToID], dep.FromID)
@@ -119,6 +125,7 @@ func (g *Graph) Subgraph(nodes []string) *Graph {
 	sub := &Graph{
 		Edges:        make(map[string][]string),
 		ReverseEdges: make(map[string][]string),
+		Calls:        make(map[string][]string),
 	}
 
 	for _, node := range nodes {

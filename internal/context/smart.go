@@ -104,7 +104,6 @@ type SmartContextOptions struct {
 	Depth           int     // Max hops from entry points (default: 2)
 	SearchLimit     int     // Max search results for entry points (default: 20)
 	KeystoneBoost   float64 // Multiplier for keystone entities (default: 2.0)
-	TagBoost        float64 // Multiplier for tagged entities (default: 1.5)
 	DisableSemantic bool    // Disable semantic search even if embeddings exist
 }
 
@@ -142,17 +141,15 @@ func DefaultSmartContextOptions() SmartContextOptions {
 		Depth:         2,
 		SearchLimit:   20,
 		KeystoneBoost: 2.0,
-		TagBoost:      1.5,
 	}
 }
 
 // SmartContext assembles intent-aware context for a task description.
 type SmartContext struct {
-	store         *store.Store
-	graph         *graph.Graph
-	options       SmartContextOptions
-	embedder      embeddings.Embedder
-	hasEmbeddings bool
+	store    *store.Store
+	graph    *graph.Graph
+	options  SmartContextOptions
+	embedder embeddings.Embedder
 }
 
 // NewSmartContext creates a new smart context assembler.
@@ -169,19 +166,11 @@ func NewSmartContext(s *store.Store, g *graph.Graph, opts SmartContextOptions) *
 	if opts.KeystoneBoost <= 0 {
 		opts.KeystoneBoost = 2.0
 	}
-	if opts.TagBoost <= 0 {
-		opts.TagBoost = 1.5
-	}
 
 	sc := &SmartContext{
 		store:   s,
 		graph:   g,
 		options: opts,
-	}
-
-	// Check if embeddings are available (unless disabled)
-	if !opts.DisableSemantic {
-		sc.hasEmbeddings = sc.checkEmbeddingsAvailable()
 	}
 
 	return sc
@@ -201,7 +190,7 @@ func (sc *SmartContext) initEmbedder() error {
 	if sc.embedder != nil {
 		return nil
 	}
-	emb, err := embeddings.NewLocalEmbedder()
+	emb, err := embeddings.NewCachedEmbedder()
 	if err != nil {
 		return err
 	}
@@ -227,34 +216,18 @@ func (sc *SmartContext) Assemble() (*SmartContextResult, error) {
 	intent := ExtractIntent(sc.options.TaskDescription)
 	result.Intent = intent
 
-	// Step 2: Find entry points using hybrid search (semantic + keyword)
-	var entryPoints []*EntryPoint
-	var err error
-
-	if sc.hasEmbeddings {
-		// Hybrid search: combine semantic and keyword results
-		keywordEPs, keywordErr := sc.findEntryPoints(intent)
-		if keywordErr != nil {
-			return nil, keywordErr
-		}
-
-		semanticEPs, semanticErr := sc.findSemanticEntryPoints(sc.options.TaskDescription)
-		if semanticErr != nil {
-			// Semantic search failed - fall back to keyword only
-			result.Warnings = append(result.Warnings,
-				"Semantic search failed, using keyword search only: "+semanticErr.Error())
-			entryPoints = keywordEPs
-		} else {
-			// Merge and apply hybrid scoring
-			entryPoints = mergeEntryPoints(keywordEPs, semanticEPs)
-			entryPoints = applyHybridScoring(entryPoints, DefaultHybridWeights())
-			result.HybridSearchUsed = true
-		}
-	} else {
-		// No embeddings - use keyword search only
-		entryPoints, err = sc.findEntryPoints(intent)
+	// Resolve inexpensive lexical evidence before considering local vectors.
+	entryPoints, err := sc.findEntryPoints(intent)
+	if err != nil {
+		return nil, err
+	}
+	if !sc.options.DisableSemantic && !strongEvidence(entryPoints) && sc.checkEmbeddingsAvailable() {
+		semantic, err := sc.findSemanticEntryPoints(sc.options.TaskDescription)
 		if err != nil {
-			return nil, err
+			result.Warnings = append(result.Warnings, "Semantic search unavailable. Using lexical results.")
+		} else if len(semantic) > 0 {
+			entryPoints = applyHybridScoring(mergeEntryPoints(entryPoints, semantic), DefaultHybridWeights())
+			result.HybridSearchUsed = true
 		}
 	}
 
@@ -483,49 +456,17 @@ func (sc *SmartContext) findEntryPoints(intent *Intent) ([]*EntryPoint, error) {
 	if len(entryPoints) > 0 && entryPoints[0].Source == SourceExplicitMention && len(intent.EntityMentions) == 1 && len(intent.Keywords) == 1 {
 		return entryPoints, nil
 	}
-	// First, search for explicitly mentioned entities
-	for _, mention := range intent.EntityMentions {
-		results, err := sc.store.SearchEntities(store.SearchOptions{
-			Query: mention,
-			Limit: 5,
-		})
-		if err != nil {
-			continue
-		}
-
-		for _, r := range results {
-			if sc.options.Overlay.replaced(r.Entity.FilePath) || seenIDs[r.Entity.ID] {
+	if !strongEvidence(entryPoints) || len(entryPoints) == 1 && entryPoints[0].Reason == "symbol phrase" {
+		// First, search for explicitly mentioned entities
+		for _, mention := range intent.EntityMentions {
+			results, err := sc.store.SearchEntities(store.SearchOptions{
+				Query: mention,
+				Limit: 5,
+			})
+			if err != nil {
 				continue
 			}
-			seenIDs[r.Entity.ID] = true
 
-			ep := &EntryPoint{
-				Entity:    r.Entity,
-				ID:        r.Entity.ID,
-				Name:      r.Entity.Name,
-				Type:      r.Entity.EntityType,
-				Location:  formatLocation(r.Entity),
-				Relevance: r.CombinedScore * 1.5, // Boost explicit mentions
-				Reason:    "Explicitly mentioned in task",
-				PageRank:  r.PageRank,
-			}
-
-			if r.PageRank >= 0.15 {
-				ep.IsKeystone = true
-			}
-
-			entryPoints = append(entryPoints, ep)
-		}
-	}
-
-	// Search using keywords
-	if len(intent.Keywords) > 0 {
-		query := strings.Join(intent.Keywords, " ")
-		results, err := sc.store.SearchEntities(store.SearchOptions{
-			Query: query,
-			Limit: sc.options.SearchLimit,
-		})
-		if err == nil {
 			for _, r := range results {
 				if sc.options.Overlay.replaced(r.Entity.FilePath) || seenIDs[r.Entity.ID] {
 					continue
@@ -538,8 +479,8 @@ func (sc *SmartContext) findEntryPoints(intent *Intent) ([]*EntryPoint, error) {
 					Name:      r.Entity.Name,
 					Type:      r.Entity.EntityType,
 					Location:  formatLocation(r.Entity),
-					Relevance: r.CombinedScore,
-					Reason:    "Keyword match: " + query,
+					Relevance: r.CombinedScore * 1.5, // Boost explicit mentions
+					Reason:    "Explicitly mentioned in task",
 					PageRank:  r.PageRank,
 				}
 
@@ -551,24 +492,15 @@ func (sc *SmartContext) findEntryPoints(intent *Intent) ([]*EntryPoint, error) {
 			}
 		}
 
-		// Fallback: if combined search returned few results, search individual keywords
-		// and merge results. This handles cases where terms don't co-occur but are
-		// individually relevant.
-		minResultsThreshold := 3
-		if len(entryPoints) < minResultsThreshold && len(intent.Keywords) > 1 {
-			for _, kw := range intent.Keywords[:min(len(intent.Keywords), 5)] {
-				// Skip short keywords that are likely noise
-				if len(kw) < 3 {
-					continue
-				}
-				kwResults, kwErr := sc.store.SearchEntities(store.SearchOptions{
-					Query: kw,
-					Limit: 5, // Limit per-keyword results
-				})
-				if kwErr != nil {
-					continue
-				}
-				for _, r := range kwResults {
+		// Search using keywords
+		if len(intent.Keywords) > 0 {
+			query := strings.Join(intent.Keywords, " ")
+			results, err := sc.store.SearchEntities(store.SearchOptions{
+				Query: query,
+				Limit: sc.options.SearchLimit,
+			})
+			if err == nil {
+				for _, r := range results {
 					if sc.options.Overlay.replaced(r.Entity.FilePath) || seenIDs[r.Entity.ID] {
 						continue
 					}
@@ -580,8 +512,8 @@ func (sc *SmartContext) findEntryPoints(intent *Intent) ([]*EntryPoint, error) {
 						Name:      r.Entity.Name,
 						Type:      r.Entity.EntityType,
 						Location:  formatLocation(r.Entity),
-						Relevance: r.CombinedScore * 0.8, // Slightly lower score for fallback results
-						Reason:    "Keyword match: " + kw,
+						Relevance: r.CombinedScore,
+						Reason:    "Keyword match: " + query,
 						PageRank:  r.PageRank,
 					}
 
@@ -592,9 +524,52 @@ func (sc *SmartContext) findEntryPoints(intent *Intent) ([]*EntryPoint, error) {
 					entryPoints = append(entryPoints, ep)
 				}
 			}
-		}
-	}
 
+			// Fallback: if combined search returned few results, search individual keywords
+			// and merge results. This handles cases where terms don't co-occur but are
+			// individually relevant.
+			minResultsThreshold := 3
+			if len(entryPoints) < minResultsThreshold && len(intent.Keywords) > 1 {
+				for _, kw := range intent.Keywords[:min(len(intent.Keywords), 5)] {
+					// Skip short keywords that are likely noise
+					if len(kw) < 3 {
+						continue
+					}
+					kwResults, kwErr := sc.store.SearchEntities(store.SearchOptions{
+						Query: kw,
+						Limit: 5, // Limit per-keyword results
+					})
+					if kwErr != nil {
+						continue
+					}
+					for _, r := range kwResults {
+						if sc.options.Overlay.replaced(r.Entity.FilePath) || seenIDs[r.Entity.ID] {
+							continue
+						}
+						seenIDs[r.Entity.ID] = true
+
+						ep := &EntryPoint{
+							Entity:    r.Entity,
+							ID:        r.Entity.ID,
+							Name:      r.Entity.Name,
+							Type:      r.Entity.EntityType,
+							Location:  formatLocation(r.Entity),
+							Relevance: r.CombinedScore * 0.8, // Slightly lower score for fallback results
+							Reason:    "Keyword match: " + kw,
+							PageRank:  r.PageRank,
+						}
+
+						if r.PageRank >= 0.15 {
+							ep.IsKeystone = true
+						}
+
+						entryPoints = append(entryPoints, ep)
+					}
+				}
+			}
+		}
+
+	}
 	// Preserve exact identifiers; score evidence from names, paths and source
 	// before letting graph centrality break ties.
 	for _, ep := range entryPoints {
@@ -717,7 +692,14 @@ func applyHybridScoring(entryPoints []*EntryPoint, weights HybridWeights) []*Ent
 		return entryPoints
 	}
 
-	// Find max PageRank for normalization
+	// Preserve raw scores during merge. Normalize only for comparing
+	// different signals, with an upper bound for exact matches.
+	maxKeyword := 1.0
+	for _, ep := range entryPoints {
+		if ep.Source != SourceExplicitMention {
+			maxKeyword = max(maxKeyword, ep.KeywordScore)
+		}
+	}
 	maxPageRank := 0.0
 	for _, ep := range entryPoints {
 		if ep.PageRank > maxPageRank {
@@ -727,7 +709,9 @@ func applyHybridScoring(entryPoints []*EntryPoint, weights HybridWeights) []*Ent
 
 	// Calculate hybrid scores
 	for _, ep := range entryPoints {
-		ep.Relevance = hybridScore(ep, weights, maxPageRank)
+		scaled := *ep
+		scaled.KeywordScore /= maxKeyword
+		ep.Relevance = hybridScore(&scaled, weights, maxPageRank)
 	}
 
 	// A central but unrelated utility should not displace a stronger match.
@@ -773,6 +757,9 @@ func (sc *SmartContext) findSemanticEntryPoints(taskDescription string) ([]*Entr
 
 	var entryPoints []*EntryPoint
 	for _, r := range results {
+		if r.Similarity < 0.35 {
+			continue
+		}
 		// Get entity details
 		entity, err := sc.store.GetEntity(r.EntityID)
 		if err != nil || entity == nil || sc.options.Overlay.replaced(entity.FilePath) {

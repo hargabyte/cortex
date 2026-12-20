@@ -6,6 +6,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 
@@ -326,6 +327,7 @@ func ResolveForTarget(storeDB *store.Store, target string) ([]*store.Entity, err
 }
 
 // resolveGlobTarget resolves glob patterns to entities.
+// resolveGlobTarget expands a wildcard into matching indexed source paths.
 func resolveGlobTarget(storeDB *store.Store, pattern string) ([]*store.Entity, error) {
 	// Get all file entries and match against glob
 	files, err := storeDB.GetAllFileEntries()
@@ -410,12 +412,28 @@ func testFunction(e *store.Entity) bool {
 
 // Prefer tests with actual call edges. Fall back to sibling test files when
 // language extraction or dynamic dispatch leaves the call graph incomplete.
-func neighborhood(db *store.Store, g *graph.Graph, e *store.Entity, pending map[string]string) (tests, dependents []string) {
-	if testPath(e.FilePath) {
-		return nil, nil
-	}
-	ids := append([]string(nil), g.Predecessors(e.ID)...)
+// Multiple dependency types can connect the same two declarations.
+func distinctDependents(g *graph.Graph, id string) []string {
+	ids := slices.Clone(g.Predecessors(id))
 	sort.Strings(ids)
+	return slices.Compact(ids)
+}
+
+func callerCount(g *graph.Graph, id string) int {
+	n := 0
+	for _, from := range distinctDependents(g, id) {
+		if slices.Contains(g.Calls[from], id) {
+			n++
+		}
+	}
+	return n
+}
+
+func neighborhood(db *store.Store, g *graph.Graph, e *store.Entity, pending map[string]string) (tests, dependents []string, basis string) {
+	if testPath(e.FilePath) {
+		return nil, nil, ""
+	}
+	ids := distinctDependents(g, e.ID)
 	for _, id := range ids[:min(24, len(ids))] {
 		te, err := db.GetEntity(id)
 		if err != nil || te == nil || te.Status != "active" || pending[te.FilePath] != "" {
@@ -424,7 +442,8 @@ func neighborhood(db *store.Store, g *graph.Graph, e *store.Entity, pending map[
 		if !testPath(te.FilePath) && len(dependents) < 3 {
 			dependents = append(dependents, te.Name+" "+formatLocation(te))
 		}
-		if testFunction(te) && len(tests) < 3 {
+		if testFunction(te) && len(tests) < 3 && slices.Contains(g.Calls[id], e.ID) {
+			basis = "direct call"
 			tests = append(tests, formatLocation(te))
 		}
 		if len(tests) == 3 && len(dependents) == 3 {
@@ -432,8 +451,22 @@ func neighborhood(db *store.Store, g *graph.Graph, e *store.Entity, pending map[
 		}
 	}
 	if len(tests) == 0 {
+		rows, err := db.DB().Query("SELECT DISTINCT test_file,test_name FROM test_entity_map WHERE entity_id=? ORDER BY test_file,test_name LIMIT 12", e.ID)
+		if err == nil {
+			for rows.Next() && len(tests) < 3 {
+				var file, name string
+				if rows.Scan(&file, &name) == nil && pending[file] == "" && filepath.IsLocal(file) {
+					tests = append(tests, file+" "+name)
+					basis = "imported coverage"
+				}
+			}
+			rows.Close()
+		}
+	}
+	if len(tests) == 0 {
 		for _, te := range FindRelatedTests(db, e) {
 			if pending[te.FilePath] == "" {
+				basis = "nearby test file"
 				tests = append(tests, formatLocation(te))
 			}
 			if len(tests) == 3 {
@@ -442,7 +475,7 @@ func neighborhood(db *store.Store, g *graph.Graph, e *store.Entity, pending map[
 		}
 	}
 	sort.Strings(tests)
-	return tests, dependents
+	return tests, dependents, basis
 }
 
 // estimateTokensForEntity estimates tokens for a single entity at given density.

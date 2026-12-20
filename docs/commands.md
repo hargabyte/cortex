@@ -21,6 +21,28 @@ Apply the reminder with `--write`. To remove the managed block, use `cx setup --
 
 The budget is an estimate for included entities. Actions, warnings and formatting also consume tokens.
 
+## Asking questions
+
+Run `cx --for-agents` alone to check the root first. Add a quoted task for a JSON answer.
+
+| Example | What Cortex returns |
+|---|---|
+| `cx "Who calls Login?"` | Caller trace |
+| `cx "What breaks if I change auth.go?"` | Impact check |
+| `cx "Which tests cover Login?"` | Target brief with available test evidence |
+| `cx "Which tests should I run?"` | Test recommendations for the diff |
+| `cx "What changed since yesterday?"` | Changes since the last scan before yesterday's local midnight on this branch |
+| `cx "Continue my previous task"` | The task saved with `--remember` |
+| `cx "Explain Login"` | Task brief with a static call path when available |
+
+Compact briefs default to 2,100 bytes. Check `matched_terms` and `unmatched_terms` when the status is `uncertain`. Refine the task before relying on a weak match. Test evidence distinguishes direct calls, imported coverage and nearby test files. Proximity alone cannot establish coverage.
+
+## Local project notes
+
+Use `cx remember "Login rotates tokens" --for auth.go`. Repeat `--for` for up to five indexed project-relative paths. Without a path, Cortex tries to find exact symbol references and labels notes without evidence `unverified`. Each project path can hold 128 notes of up to 512 bytes each. Notes store the scan revision and hashes in the user's configuration directory under `cortex/knowledge`.
+
+Up to two relevant notes can appear in a brief. Treat them as user claims. Check `cx remember --list` for source changes flagged `needs_review`. After reviewing and refreshing, save the same text and paths again to update the hashes. Remove a note with `cx remember --forget <id>`. The separate `cx --forget` clears the saved task.
+
 ## Context Assembly
 
 | Command | Purpose |

@@ -235,8 +235,40 @@ func (td *TestDiscovery) discoverTestsInFile(filePath, language string) ([]Disco
 // StoreDiscoveredTests saves discovered test functions to the database.
 // This allows querying test functions as entities.
 func (td *TestDiscovery) StoreDiscoveredTests(tests []DiscoveredTest) error {
-	// Store tests as entities with test_type metadata
-	for _, test := range tests {
+	// Reuse the scanner's handle even when a test has moved or still
+	// uses a legacy ID. Never overwrite source bodies with test metadata.
+	type location struct {
+		file, name string
+		line       int
+	}
+	known := map[location]string{}
+	if len(tests) > 0 {
+		rows, err := td.store.DB().Query("SELECT file_path,name,line_start,id FROM entities WHERE status='active' AND entity_type='function'")
+		if err != nil {
+			return err
+		}
+		for rows.Next() {
+			var l location
+			var id string
+			if err := rows.Scan(&l.file, &l.name, &l.line, &id); err != nil {
+				rows.Close()
+				return err
+			}
+			known[l] = id
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return err
+		}
+	}
+	for i, test := range tests {
+		if id := known[location{filepath.ToSlash(test.FilePath), test.Name, test.StartLine}]; id != "" {
+			tests[i].EntityID = id
+			if err := td.store.UpdateEntity(&store.Entity{ID: id, Kind: string(test.TestType)}); err != nil {
+				return err
+			}
+			continue
+		}
 		endLine := test.EndLine
 		entity := &store.Entity{
 			ID:         test.EntityID,

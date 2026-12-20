@@ -2,7 +2,11 @@ package cmd
 
 import (
 	"os"
+	"path/filepath"
 	"strings"
+
+	"github.com/anthropics/cx/internal/config"
+	"github.com/anthropics/cx/internal/store"
 
 	"github.com/spf13/cobra"
 )
@@ -74,6 +78,9 @@ func runCx(cmd *cobra.Command, args []string) error {
 	if hook, _ := cmd.Flags().GetBool("session-hook"); hook {
 		return sessionHook(cmd)
 	}
+	if forAgents {
+		outputFormat = "json"
+	}
 	if handled, err := handleContinuity(cmd, args); handled {
 		return err
 	}
@@ -81,7 +88,23 @@ func runCx(cmd *cobra.Command, args []string) error {
 		return runUI(cmd)
 	}
 	if forAgents {
-		return runSessionRecovery(cmd)
+		if len(args) == 0 && contextFor == "" && contextSmart == "" && cxSince == "" && cxTrace == "" && cxBlame == "" && !cxMap {
+			return runSessionRecovery(cmd)
+		}
+		if len(args) > 0 && contextSmart == "" && contextFor == "" && cxSince == "" && !contextFull {
+			root, err := config.IndexRoot(".")
+			if err != nil {
+				return err
+			}
+			exists, err := store.HasIndex(filepath.Join(root, config.ConfigDirName))
+			if err != nil {
+				return err
+			}
+			if !exists {
+				return runSessionRecovery(cmd)
+			}
+			return routeTask(cmd, strings.Join(args, " "))
+		}
 	}
 	// Flag-based dispatch (highest priority)
 	if cxMap {
@@ -122,11 +145,11 @@ func runCx(cmd *cobra.Command, args []string) error {
 	// A quoted task or multiple words open smart context. Preserve real
 	// filenames containing spaces and the existing single-symbol shorthand.
 	if len(args) > 1 || len(strings.Fields(target)) > 1 {
-		if _, err := os.Stat(target); len(args) > 1 || os.IsNotExist(err) {
+		if _, err := os.Stat(target); len(args) > 1 || err != nil {
 			if outputFormat == "cgf" {
 				return runSmartContext(cmd, strings.Join(args, " "))
 			}
-			return runBrief(cmd, strings.Join(args, " "), "")
+			return routeTask(cmd, strings.Join(args, " "))
 		}
 	}
 	// File path → safety check

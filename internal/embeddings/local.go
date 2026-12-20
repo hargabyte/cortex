@@ -51,16 +51,21 @@ func NewLocalEmbedder() (Embedder, error) {
 
 // NewHugotEmbedder creates a new HugotEmbedder with the all-MiniLM-L6-v2 model.
 func NewHugotEmbedder() (*HugotEmbedder, error) {
+	return newEmbedder(os.Getenv("CX_MCP_CHILD") != "1")
+}
+
+// NewCachedEmbedder never fetches weights during search or MCP calls.
+func NewCachedEmbedder() (Embedder, error) { return newEmbedder(false) }
+
+func newEmbedder(allowDownload bool) (*HugotEmbedder, error) {
+	modelPath, err := prepareModel(getModelCacheDir(), allowDownload)
+	if err != nil {
+		return nil, fmt.Errorf("prepare %s: %w", DefaultModel, err)
+	}
 	// Use pure Go session (no CGO, no external dependencies)
 	session, err := hugot.NewGoSession()
 	if err != nil {
 		return nil, fmt.Errorf("create hugot session: %w", err)
-	}
-
-	modelPath, err := ensureModel(getModelCacheDir())
-	if err != nil {
-		session.Destroy()
-		return nil, fmt.Errorf("prepare %s: %w", DefaultModel, err)
 	}
 
 	// Create feature extraction pipeline

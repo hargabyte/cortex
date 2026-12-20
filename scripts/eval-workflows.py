@@ -24,6 +24,21 @@ PROJECT = {
 "preserve existing Codex settings when installing globally": ["cmd/codex.go","cmd/setup.go"],
 "trace how Python function calls are extracted": ["extract/callgraph_python.go","extract/callgraph.go"]}
 
+# Additional regression set from the 0.10 review. Retain punctuation to
+# exercise the Windows task dispatcher, including quoted questions.
+REVIEW = {
+    "Where is my saved query kept between coding sessions?": ["cmd/continuity.go"],
+    "The editor is halfway through a change and the file won't parse, how do we fall back?": ["context/live.go","scan/scan.go"],
+    "Why are large patches ignored when learning which files tend to change together?": ["scan/coedit.go"],
+    "Where do we prevent a child process from launching another MCP instance?": ["cmd/serve.go"],
+    "How are the hashes for untracked files compared with the previous scan?": ["diff/scan.go"],
+    "Find the logic that keeps my own instructions intact when removing Cortex": ["cmd/setup.go","cmd/codex.go"],
+    "How does the startup hook avoid injecting project text?": ["cmd/adoption.go"],
+    "Where does a wildcard get expanded into matching source paths?": ["context/target.go"],
+    "How can I read the embedding from an older revision?": ["store/embeddings.go"],
+    "Where is the continuation offset computed for a page of file changes?": ["diff/page.go"],
+}
+
 # Same behavior across languages, with competing names and unrelated filenames.
 # Each case is (symbol, body, two independently worded questions).
 CASES = [
@@ -77,10 +92,26 @@ def source(ext, name, body):
     }[ext] + "\n"
 
 
+# Recorded after development. Report independently of the release gates.
+PROBES = {
+    "where can we raise the maximum number of pending files that can be previewed": ["context/live.go"],
+    "avoid keeping the database locked while waiting for the next tool request": ["mcp/server.go"],
+    "explain how incomplete indexing is handled when loading a model fails": ["scan/scan.go"],
+    "where are tag multipliers applied to search results": ["context/smart.go"],
+    "how do we distinguish a test file from normal Python code": ["extract/testfuncs.go"],
+    "where do we protect code from edits outside the repository": ["config/config.go", "context/target.go", "diff/scan.go"],
+    "find the source of the menu item numbers in the terminal": ["cmd/ui.go"],
+    "which code decides whether graph edges need to be reinserted": ["store/scan.go"],
+    "where do we check that a downloaded file has the correct checksum": ["embeddings/model.go"],
+    "why does a missing project tell an agent to scan first": ["cmd/session.go", "cmd/adoption.go", "mcp/server.go"],
+}
+
+
 def evaluate(binary, root, tasks):
     def run(*args):
         return subprocess.check_output([binary, *args, "--format=json"], cwd=root, timeout=120)
-    run("scan")
+    if not (root / ".cx").exists():
+        run("scan")
     rows = []
     for prompt, expected in tasks:
         start = time.perf_counter()
@@ -111,6 +142,7 @@ def main():
     parser.add_argument("binary", type=lambda s: Path(s).resolve(strict=True))
     parser.add_argument("--minimum", type=float, default=0.85)
     parser.add_argument("--project-only", action="store_true")
+    parser.add_argument("--review-minimum", type=float, default=0.70)
     args = parser.parse_args()
     src = Path(__file__).resolve().parents[1]
     with tempfile.TemporaryDirectory() as temp:
@@ -121,8 +153,13 @@ def main():
         (root / ".git").mkdir()
         tasks = [(q, ["internal/" + p for p in paths]) for q, paths in PROJECT.items()]
         score = report("project", evaluate(args.binary, root, tasks))
+        review = [(q, ["internal/" + p for p in paths]) for q, paths in REVIEW.items()]
+        reviewed = report("review", evaluate(args.binary, root, review))
+        probes = [(q, ["internal/" + p for p in paths]) for q, paths in PROBES.items()]
+        report("probes", evaluate(args.binary, root, probes))
+        failed = score < args.minimum or reviewed < args.review_minimum
         if args.project_only:
-            return int(score < args.minimum)
+            return int(failed)
         all_rows = []
         for ext, variants in LANGUAGES.items():
             root = Path(temp) / ext
@@ -137,7 +174,7 @@ def main():
             report(ext, rows)
             all_rows.extend(rows)
         controlled = report("controlled", all_rows)
-        return int(min(score, controlled) < args.minimum)
+        return int(failed or controlled < args.minimum)
 
 
 if __name__ == "__main__":

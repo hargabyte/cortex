@@ -195,7 +195,16 @@ cx --map                            # Explore the project structure
 cx --diff                           # Review uncommitted Git changes
 ```
 
-Task and file results default to YAML. Choose `--format json` for machine-readable output.
+Task and file results default to YAML. Use `cx --for-agents "fix login failures"` for JSON. Compact briefs default to 2,100 bytes. When the result is `uncertain`, check the unmatched words and try a specific name or path.
+
+```bash
+cx "Who calls LoginUser?"
+cx "What breaks if I change src/auth/login.go?"
+cx "How does LoginUser work?"
+cx "Which tests should I run?"
+```
+
+Caller, impact and changed-test questions use the corresponding command's output. Cortex never runs the suggested tests for you. A `static_call_path` shows one possible chain of indexed calls. Check the source for runtime conditions.
 
 | Option | When to use it |
 |---|---|
@@ -215,6 +224,16 @@ cx --forget                         # Delete the project bookmark
 
 Only `--remember` saves a task. It stores one query and scan revision per project in the OS user cache under `cortex/tasks`. Keep sensitive text out of saved queries.
 
+### Save project knowledge
+
+```bash
+cx remember "LoginUser rotates the session token" --for src/auth/login.go
+cx remember --list
+cx remember --forget <id>
+```
+
+Relevant notes can appear in `user_notes`. Cortex stores them locally under the OS user configuration directory in `cortex/knowledge`, keyed by project path. Keep secrets out of notes. A `current` note has unchanged source files. Verify the claim yourself. Changed evidence stays marked `needs_review` after refresh until you verify and save it again.
+
 ### `cx scan` and `cx refresh` — Keep the graph current
 
 ```bash
@@ -227,6 +246,8 @@ cx "fix login" --since before-refactor
 ```
 
 **Review edits before refreshing.** An update moves the baseline used by later checks. Use `cx call diff '{}'` to compare the current files with the index, including additions and deletions. A failed parse leaves the previous graph available.
+
+Moving a declaration down a file preserves its indexed ID when Cortex can match it to its previous declaration. Refresh can then retain caller links without reprocessing the callers.
 
 A scan tag or revision belongs to the embedded Dolt database. Git commits are recorded separately. The `changes` list covers committed scan differences. The `worktree` list covers edits since the last scan.
 
@@ -243,7 +264,7 @@ cx scan --embed                     # Optional local embeddings
 cx find --semantic "validate credentials"
 ```
 
-The first embedding run downloads a model. See [semantic search](docs/semantic-search.md) for more details.
+The first explicit `cx scan --embed` can download a model. Query-time embedding uses cached models only. See [semantic search](docs/semantic-search.md) for more details.
 
 ### `cx check` — Review an edit
 

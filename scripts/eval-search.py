@@ -95,6 +95,14 @@ def profile(binary, project, run, tasks):
             raise RuntimeError(refresh)
         timings.append(ms)
     report("one file refresh", timings)
+    timings = []
+    for i in range(5):
+        source.write_bytes(b"\n" * (i + 1) + before)
+        refresh, ms = timed("refresh")
+        if refresh["files"] != 1 or refresh.get("archived", 0):
+            raise RuntimeError(f"line shift relinked unrelated declarations {refresh}")
+        timings.append(ms)
+    report("line shift refresh", timings)
 
 
 def main():

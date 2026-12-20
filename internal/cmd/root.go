@@ -37,6 +37,7 @@ var rootCmd = &cobra.Command{
   cx --for auth.go            Inspect a file and its neighbors
   cx --since v1               Review changes since a scan tag
   cx check auth.go            Check impact before editing
+  cx remember "note" --for f  Save a local note tied to an indexed source file
   cx changes                  Compare files to the index, including untracked edits
   cx refresh                  Index changed files
 
@@ -69,7 +70,7 @@ func Execute() {
 	if os.Getenv("CX_USAGE") == "1" && cmd != nil {
 		switch cmd.Name() {
 		case "cx":
-			if forAgents || (len(cmd.Flags().Args()) == 0 && contextSmart == "" && contextFor == "" && cxSince == "" && !cmd.Flags().Changed("resume")) {
+			if len(cmd.Flags().Args()) == 0 && contextSmart == "" && contextFor == "" && cxSince == "" && !cmd.Flags().Changed("resume") {
 				metrics.Record(metrics.Discovery)
 			} else {
 				metrics.Record(metrics.Query)
@@ -91,7 +92,7 @@ func init() {
 	rootCmd.PersistentFlags().StringVar(&configPath, "config", "", "Path to config file (default: .cx/config.yaml)")
 	rootCmd.PersistentFlags().StringVar(&outputFormat, "format", "yaml", "Output format (yaml|json|jsonl|cgf)")
 	rootCmd.PersistentFlags().StringVar(&outputDensity, "density", "medium", "Output density (sparse|medium|dense|smart)")
-	rootCmd.Flags().BoolVar(&forAgents, "for-agents", false, "Compact startup JSON (add --help for the full schema)")
+	rootCmd.Flags().BoolVar(&forAgents, "for-agents", false, "Return startup JSON or query a task in JSON (add --help for the full schema)")
 
 	// Set custom help function to intercept --for-agents flag
 	originalHelp := rootCmd.HelpFunc()

@@ -29,12 +29,12 @@ var modelFiles = []modelFile{
 	{"onnx/model.onnx", 90405214, "6fd5d72fe4589f189f8ebc006442dbb529bb7ce38f8082112682524616046452"},
 }
 
-// ensureModel downloads and verifies the local embedding model for semantic
+// prepareModel downloads and verifies the local embedding model for semantic
 // search, reusing cached files for offline queries.
-func ensureModel(cache string) (string, error) {
+func prepareModel(cache string, allowDownload bool) (string, error) {
 	dir := filepath.Join(cache, strings.ReplaceAll(DefaultModel, "/", "_"))
-	if os.Getenv("CX_MCP_CHILD") == "1" {
-		// Stdio requests may use a local model, never fetch one or start a helper.
+	if !allowDownload {
+		// Query paths only use a complete local cache.
 		for _, f := range modelFiles {
 			info, err := os.Stat(filepath.Join(dir, filepath.Base(f.path)))
 			if err != nil || !info.Mode().IsRegular() || info.Size() != f.size {

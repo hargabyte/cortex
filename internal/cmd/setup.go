@@ -166,6 +166,7 @@ func runSetup(cmd *cobra.Command, args []string) error {
 	return nil
 }
 
+// updateBlock preserves user instructions when installing or removing a managed block.
 func updateBlock(data []byte, remove bool, startMarker, endMarker, guide string) ([]byte, error) {
 	text := string(data)
 	nl := "\n"

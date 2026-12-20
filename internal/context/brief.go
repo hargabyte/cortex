@@ -36,6 +36,13 @@ type Match struct {
 }
 
 type Brief struct {
+	Path         []string          `json:"static_call_path,omitempty" yaml:"static_call_path,omitempty"`
+	TestBasis    string            `json:"test_evidence,omitempty" yaml:"test_evidence,omitempty"`
+	Notes        []Note            `json:"user_notes,omitempty" yaml:"user_notes,omitempty"`
+	Root         string            `json:"root,omitempty" yaml:"root,omitempty"`
+	Status       string            `json:"status,omitempty" yaml:"status,omitempty"`
+	Matched      []string          `json:"matched_terms,omitempty" yaml:"matched_terms,omitempty"`
+	Missing      []string          `json:"unmatched_terms,omitempty" yaml:"unmatched_terms,omitempty"`
 	Dependents   []string          `json:"direct_dependents,omitempty" yaml:"direct_dependents,omitempty"`
 	Companions   []scan.Companion  `json:"often_changed_with,omitempty" yaml:"often_changed_with,omitempty"`
 	Tests        []string          `json:"suggested_tests,omitempty" yaml:"suggested_tests,omitempty"`
@@ -136,7 +143,7 @@ func BuildBrief(db *store.Store, g *graph.Graph, req Request) (*Brief, error) {
 			confidence = "low"
 			reason = "last scan: " + reason
 		}
-		b.Matches = append(b.Matches, Match{Name: e.Name, Location: formatLocation(e), Reason: reason, ID: id, Callers: g.InDegree(e.ID), entity: e, Confidence: confidence, Pending: pending[e.FilePath]})
+		b.Matches = append(b.Matches, Match{Name: e.Name, Location: formatLocation(e), Reason: reason, ID: id, Callers: callerCount(g, e.ID), entity: e, Confidence: confidence, Pending: pending[e.FilePath]})
 	}
 	switch {
 	case req.Task != "":
@@ -201,11 +208,15 @@ func BuildBrief(db *store.Store, g *graph.Graph, req Request) (*Brief, error) {
 		}
 	}
 	b.Warnings = append(b.Warnings, view.warnings()...)
-	if len(b.Matches) > 0 {
+	b.assess(req.Task)
+	if len(b.Matches) > 0 && b.Status != "uncertain" {
 		top := b.Matches[0]
 		if top.Pending == "" {
 			b.Next = NextActions(top.entity)
-			b.Tests, b.Dependents = neighborhood(db, g, top.entity, pending)
+			b.Tests, b.Dependents, b.TestBasis = neighborhood(db, g, top.entity, pending)
+			if wantsFlow(req.Task) {
+				b.Path = callPath(db, g, top.entity, pending, req.Depth)
+			}
 			b.Companions = scan.Companions(filepath.Dir(db.Path()), revision, top.entity.FilePath, pending)
 		} else {
 			if top.ID == "" {
@@ -214,6 +225,12 @@ func BuildBrief(db *store.Store, g *graph.Graph, req Request) (*Brief, error) {
 				b.Warnings = append(b.Warnings, "Previous scan location. Verify against source before acting.")
 			}
 			b.Next = nil
+		}
+	}
+	if req.Task != "" || req.Target != "" {
+		b.Notes, err = Notes(db, root, req.Task, b.FocusFiles(), pending, false)
+		if err != nil {
+			b.Warnings = append(b.Warnings, "Local notes unavailable. Review cx remember --list.")
 		}
 	}
 	if req.Since != "" {
@@ -252,9 +269,9 @@ func BuildBrief(db *store.Store, g *graph.Graph, req Request) (*Brief, error) {
 func (b Brief) Encode(req Request, format string) ([]byte, error) {
 	limit := req.MaxBytes
 	if limit == 0 {
-		limit = 4096
+		limit = 2100
 		if req.Budget < 1024 {
-			limit = max(768, 4*req.Budget)
+			limit = min(limit, max(768, 4*req.Budget))
 		}
 	}
 	count := len(b.Matches) + len(b.Changes) + len(b.Worktree)
@@ -263,6 +280,9 @@ func (b Brief) Encode(req Request, format string) ([]byte, error) {
 	}
 	encode := func(n int, actions bool) ([]byte, error) {
 		page := b
+		if !actions || req.Offset > 0 {
+			page.Notes = nil
+		}
 		start, end := req.Offset, req.Offset+n
 		take := func(size int) (int, int) {
 			a, z := min(size, start), min(size, end)
@@ -276,6 +296,8 @@ func (b Brief) Encode(req Request, format string) ([]byte, error) {
 		page.Matches = b.Matches[a:z]
 		if a > 0 || len(page.Matches) == 0 || !actions {
 			page.Tests = nil
+			page.TestBasis = ""
+			page.Path = nil
 			page.Dependents = nil
 			page.Companions = nil
 		}

@@ -23,6 +23,7 @@ Thumbs.db
 
 # Test artifacts
 *.test
+__pycache__/
 
 # Session-specific files
 SESSION_HANDOFF.md

@@ -7,6 +7,8 @@ from statistics import median
 
 METRICS = ("seconds", "tokens", "calls", "files_read")
 ARMS = ("baseline", "cortex")
+SAVINGS = {"calls": 30, "files_read": 25, "tokens": 20, "seconds": 15}
+MIN_PAIRS = 10
 
 
 def summarize(lines):
@@ -33,11 +35,34 @@ def summarize(lines):
         for arm in ARMS:
             result[arm] = {k: sum(p[arm][k] for p in group)
                            for k in ("passed", "cx_before_search")}
+        result["early_use_percent"] = {
+            arm: round(100 * result[arm]["cx_before_search"] / len(group), 1)
+            for arm in ARMS
+        }
         if passed:
+            # Compute paired changes before aggregation. Keep zero-cost
+            # baselines for absolute differences, never divide by zero.
+            pct = {}
+            counts = {}
+            for metric in METRICS:
+                savings = [100 * (1 - p["cortex"][metric] / p["baseline"][metric])
+                           for p in passed if p["baseline"][metric] > 0]
+                pct[metric] = round(median(savings), 2) if savings else None
+                counts[metric] = len(savings)
+            result["median_savings_percent"] = pct
+            result["usable_pairs"] = counts
+            if min(counts.values()) >= MIN_PAIRS:
+                result["targets_met"] = {
+                    "adoption": result["early_use_percent"]["cortex"] >= 90,
+                    "completion": result["cortex"]["passed"] >= result["baseline"]["passed"],
+                    **{k: pct[k] >= target for k, target in SAVINGS.items()}
+                }
             result["median_delta_cortex_minus_baseline"] = {
                 k: median(p["cortex"][k] - p["baseline"][k] for p in passed)
                 for k in METRICS
             }
+        if "targets_met" not in result:
+            result["assessment"] = "insufficient paired evidence"
         report[agent] = result
     return report
 
