@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
+## [0.12.0] - 2026-12-19
+
 - Fixed Windows question handling and task arguments after `--for-agents`. Recognized questions can open caller traces, impact checks, test suggestions and saved tasks directly.
 - Preserved indexed declaration IDs across line moves and bounded concurrent file hashing to four workers.
 - Added uncertainty reporting, static call paths, test evidence and a 2,100-byte default for compact briefs. Semantic queries use cached models only.
